@@ -1,0 +1,357 @@
+#include "xparameters.h"
+#include "xil_printf.h"
+#include "xil_io.h"
+#include "xil_types.h"
+
+#include "platform.h"
+
+#include "lwip/init.h"
+#include "lwip/inet.h"
+
+#include "netif/xadapter.h"
+
+#include "xemacps.h"
+
+#include "xinterrupt_wrap.h"
+
+#include "gic_raw.h"
+#include "ipc_shared.h"
+#include "udp_perf_server.h"
+
+#include "xil_mmu.h"
+
+/* =========================================================
+ * IPC shared control
+ * ========================================================= */
+
+/*
+ * CPU0 ELF에서 실제 pointer definition.
+ *
+ * CPU1 ELF에서도 동일 physical address를 사용하는
+ * pointer를 별도로 정의하면 됨.
+ */
+
+/* =========================================================
+ * SGI debug
+ * ========================================================= */
+
+volatile u32 dbg_sgi6_recv = 0U;
+
+static volatile u32 sgi6_pending = 0U;
+
+
+/* =========================================================
+ * GEM debug
+ * ========================================================= */
+
+#define DBG_GEM_BASE       ((UINTPTR)XPAR_XEMACPS_0_BASEADDR)
+#define DBG_GEM_RXSR_ADDR  (DBG_GEM_BASE + 0x20U)
+
+#define DBG_RX_NO_BUFFER   (1U << 0)
+#define DBG_RX_OVERRUN     (1U << 2)
+#define DBG_RX_BUS_ERROR   (1U << 3)
+
+#define DBG_RX_ERROR_MASK  \
+    (DBG_RX_NO_BUFFER |    \
+     DBG_RX_OVERRUN   |    \
+     DBG_RX_BUS_ERROR)
+
+
+volatile u32 dbg_gem_rxsr_last = 0U;
+
+volatile u32 dbg_gem_rxsr_error_last = 0U;
+volatile u32 dbg_gem_rx_error_seen = 0U;
+
+volatile u32 dbg_gem_no_buffer_samples = 0U;
+volatile u32 dbg_gem_overrun_samples = 0U;
+volatile u32 dbg_gem_bus_error_samples = 0U;
+
+
+/* =========================================================
+ * Network
+ * ========================================================= */
+
+#define DEFAULT_IP_ADDRESS   "192.168.1.10"
+#define DEFAULT_IP_MASK      "255.255.255.0"
+#define DEFAULT_GW_ADDRESS   "192.168.1.1"
+
+
+struct netif server_netif;
+
+volatile ipc_ctrl_t * const ipc = (volatile ipc_ctrl_t *)(UINTPTR)IPC_CTRL_ADDR;
+
+/* =========================================================
+ * GEM diagnostic
+ * ========================================================= */
+
+static void SetupMemoryAttributes(void)
+{
+    /*
+     * CPU0 <-> CPU1 IPC control
+     *
+     * 0x16E00000 ~ 0x16FFFFFF
+     */
+    Xil_SetTlbAttributes(
+        IPC_CTRL_ADDR,
+        NORM_NONCACHE
+    );
+
+    /*
+     * CPU0 -> DMA input buffer
+     *
+     * 0x17000000 ~ 0x171FFFFF
+     */
+    Xil_SetTlbAttributes(
+        UDP_BASE_BUF,
+        NORM_NONCACHE
+    );
+
+    /*
+     * DMA -> CPU0 result buffer
+     *
+     * 0x18000000 ~ 0x181FFFFF
+     */
+    Xil_SetTlbAttributes(
+        DMA_BASE_BUF,
+        NORM_NONCACHE
+    );
+
+    DATA_SYNC;
+}
+
+static void DebugGemRxPoll(void)
+{
+    u32 status;
+    u32 errors;
+
+
+    status = Xil_In32(DBG_GEM_RXSR_ADDR);
+    errors = status & DBG_RX_ERROR_MASK;
+
+    dbg_gem_rxsr_last = status;
+
+    if (errors == 0U)
+    {
+        return;
+    }
+
+    dbg_gem_rxsr_error_last = status;
+    dbg_gem_rx_error_seen |= errors;
+
+
+    if ((errors & DBG_RX_NO_BUFFER) != 0U)
+    {
+        dbg_gem_no_buffer_samples++;
+    }
+
+
+    if ((errors & DBG_RX_OVERRUN) != 0U)
+    {
+        dbg_gem_overrun_samples++;
+    }
+
+
+    if ((errors & DBG_RX_BUS_ERROR) != 0U)
+    {
+        dbg_gem_bus_error_samples++;
+    }
+}
+
+
+/* =========================================================
+ * CPU1 -> CPU0 SGI6
+ * ========================================================= */
+
+static void Sgi6Handler(void *Ref)
+{
+    (void)Ref;
+
+    dbg_sgi6_recv++;
+
+    /*
+     * SGI는 packet count가 아니라 doorbell.
+     */
+    sgi6_pending = 1U;
+}
+
+
+/* =========================================================
+ * CPU0 interrupt setup
+ * ========================================================= */
+
+static int SetupCpu0Interrupts(void)
+{
+    int status;
+
+    u32 sgi6_intr;
+
+    UINTPTR intc_parent;
+
+
+    intc_parent = XGetEncodedIntcBaseAddr(XPAR_XSCUGIC_0_BASEADDR, XINTC_TYPE_IS_SCUGIC);
+    status = XGetEncodedIntrId(SGI_ID_6, 1U, XSGI, XINTC_TYPE_IS_SCUGIC, &sgi6_intr);
+    if (status != XST_SUCCESS)
+    {
+        return status;
+    }
+
+    status = XSetupInterruptSystem(NULL, (void *)Sgi6Handler, sgi6_intr, intc_parent, XINTERRUPT_DEFAULT_PRIORITY);
+    
+    return status;
+}
+
+
+/* =========================================================
+ * Fixed IP
+ * ========================================================= */
+
+static int assign_ip(
+    ip_addr_t *ip,
+    ip_addr_t *mask,
+    ip_addr_t *gw)
+{
+    if (!inet_aton(DEFAULT_IP_ADDRESS, ip))
+    {
+        xil_printf("Invalid IP address\r\n");
+
+        return -1;
+    }
+
+
+    if (!inet_aton(DEFAULT_IP_MASK, mask))
+    {
+        xil_printf("Invalid netmask\r\n");
+
+        return -1;
+    }
+
+
+    if (!inet_aton(DEFAULT_GW_ADDRESS, gw))
+    {
+        xil_printf("Invalid gateway\r\n");
+
+        return -1;
+    }
+
+
+    return 0;
+}
+
+
+/* =========================================================
+ * BSP hook
+ * ========================================================= */
+
+void MacConfig_SgmiiPcs(XEmacPs *xemacpsp, u32 phy_addr)
+{
+    (void)xemacpsp;
+    (void)phy_addr;
+}
+
+
+/* =========================================================
+ * MAIN
+ * ========================================================= */
+
+int main(void)
+{
+    init_platform();
+    SetupMemoryAttributes();
+
+    DATA_SYNC;
+
+    struct netif *netif = &server_netif;
+    unsigned char mac_address[] = {0x00, 0x0A, 0x35, 0x00, 0x01, 0x02};
+
+    ip_addr_t ip;
+    ip_addr_t mask;
+    ip_addr_t gw;
+
+    /*
+     * 중요:
+     *
+     * 이 함수가 GIC Distributor 전체를 초기화한다면
+     * 반드시 Ethernet interrupt setup보다 먼저 실행.
+     *
+     * 절대로 xemac_add() 이후 GIC 전체를 reset하지 말 것.
+     */
+    GicRaw_InitGlobalCpu0();
+
+    lwip_init();
+
+
+    /*
+     * IPC index 초기화는 CPU0가 boot owner이고
+     * CPU1을 아직 시작하지 않았을 때만 수행.
+     *
+     * CPU1이 이미 실행 중이면 절대로 여기서 reset 금지.
+     */
+
+    ipc->udp_prod = 0U;
+    ipc->udp_cons = 0U;
+
+    ipc->dma_prod = 0U;
+    ipc->dma_cons = 0U;
+
+    DATA_SYNC;
+
+
+    if (assign_ip(&ip, &mask, &gw) != 0)
+    {
+        return -1;
+    }
+
+
+    if (!xemac_add(netif, &ip, &mask, &gw, mac_address, XPAR_XEMACPS_0_BASEADDR))
+    {
+        xil_printf("xemac_add failed\r\n");
+
+        return -1;
+    }
+
+
+    netif_set_default(netif);
+
+    netif_set_up(netif);
+
+
+    /*
+     * CPU0 receives SGI6 only.
+     */
+    if (SetupCpu0Interrupts() != XST_SUCCESS)
+    {
+        xil_printf("CPU0 SGI6 setup failed\r\n");
+
+        return -1;
+    }
+
+
+    if (start_application() != 0)
+    {
+        xil_printf("UDP application setup failed\r\n");
+
+        return -1;
+    }
+
+
+    DATA_SYNC;
+
+
+    while (1)
+    {
+
+        xemacif_input(netif);
+
+        if ((sgi6_pending != 0U) || (ipc->dma_cons != ipc->dma_prod)) // dma 수신이 진행되어 뭐가 늘었을때 
+        {
+            sgi6_pending = 0U;
+
+            DATA_SYNC;
+
+            ServiceResultTx();
+        }
+    }
+
+
+    return 0;
+}
