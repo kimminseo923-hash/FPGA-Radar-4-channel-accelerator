@@ -1,0 +1,1005 @@
+function out = fmcw_4ch_hw_sw_non_dim(overrides)
+%FMCW_4CH_HW_SW  Real ADC -> SW/HW/compare, live XY meter map (default SW).
+%
+% RUN:
+%   out = fmcw_4ch_hw_sw();
+%   out = fmcw_4ch_hw_sw(struct('numFrames',10));
+%   out = fmcw_4ch_hw_sw(struct( ...
+%       'iqOrder','I_HIGH_Q_LOW','angleSign',-1,'rangeBinCorrection',3));
+%
+% Input: IWR1843/DCA1000 IIQQ 4-channel ADC .bin, 128 samples,
+%        255/256 chirps, 200 frames. Raw ADC samples are used unchanged.
+% TX: 512 UDP packets/frame, 1024 B each, CH0+CH1 / CH2+CH3 per chirp.
+% RX: word0=[frameID,FF,count16], word1..N=[frameID,Range8,Doppler8,Angle8].
+% LIVE XY:
+%   RangeMeters = correctedRangeBin * Fs*c / (2*slope*128)
+%   velocityMps = signedDopplerBin * lambda / (2*256*chirpPeriod)
+%   sin(theta) = signedAngleBin * lambda / (angleFFTSize * RXspacing)
+%   position X = RangeMeters*sin(theta), Y = RangeMeters*cos(theta)
+%   marker area is proportional to ABSOLUTE radial velocity, not target size.
+% ASSUMPTIONS: 4 RX channels form a ULA with d=lambda/2 (configurable),
+%   no phase/boresight calibration, and hardware Angle bin from 16-pt FFT.
+%   The map is a physical-axis estimate, NOT independently verified position.
+% Default TX: 32-packet batched writes, no requested per-packet gap.
+% Optional interPacketPause=100e-6 restores individually paced writes.
+% Set dryRun=true to parse/pack without sending. Saves MAT + CSV results.
+% FAST TX (only if FPGA accepts back-to-back datagrams):
+%   out = fmcw_4ch_hw_sw(struct( ...
+%       'processingMode','hw','interPacketPause',0,'burstPackets',32));
+% With interPacketPause=0 and measurePacketGaps=false, one write sends a
+% burst, split by udpport into the SAME ordered 1024-byte UDP datagrams.
+% Setting a positive interPacketPause or measurePacketGaps=true uses
+% individual writes; measured gaps are host WRITE starts, not wire times.
+% RX is read in batches; plotting is deferred until frame boundaries/waits.
+% All received frames remain available in the browser and saved results.
+% Compare out.txBurstsMs, out.txWriteCalls, out.elapsedSeconds, out.complete.
+% Faster bursts can overrun the FPGA packet FIFO even with a 2-frame window.
+% If results are missing, restore interPacketPause=100e-6 and reset/resync
+% the FPGA as appropriate before another run. No automatic resend is used.
+%
+if nargin < 1 || isempty(overrides), overrides = struct(); end
+assert(isstruct(overrides) && isscalar(overrides), 'overrides must be scalar struct.');
+
+% SW/HW extension: SW is default, no network socket is opened in that mode.
+% out=fmcw_4ch_hw_sw(struct('processingMode','sw','numFrames',10));
+% out=fmcw_4ch_hw_sw(struct('processingMode','compare','numFrames',10));
+% See README_KO.md for the explicit FFT assumptions and range +3 correction.
+% ------------------------ Configuration ----------------------------------
+cfg.processingMode = 'sw';             % sw | hw | compare
+cfg.sw = fmcw_sw_defaults();           % partial nested overrides are merged below
+cfg.fpgaIP             = '192.168.1.10';
+cfg.fpgaPort           = 5001;
+cfg.pcIP               = '192.168.1.20';
+cfg.pcPort             = 5002;
+cfg.inputFile          = '';           % chooser opens when empty
+cfg.rawChirps          = 0;            % 0=auto (255 or 256), or force 255/256
+cfg.startFrame         = 1;            % 1-based source .bin frame number
+cfg.numFrames          = 200;          % process 200 source frames
+cfg.iqOrder            = 'I_LOW_Q_HIGH';
+cfg.interPacketPause   = 0;            % retain the tested fast batched TX setting
+cfg.burstPackets       = 32;           % max datagrams/write in unpaced mode; pause boundary
+cfg.burstPauseSeconds  = 0;            % no extra burst pause
+cfg.rxDrainEveryPackets= 32;           % RX service once per packet burst
+cfg.interFramePause    = 0;            % next frame waits for reply below
+cfg.timeoutSeconds     = 8;            % final receive drain timeout
+cfg.waitForEachResult  = true;         % use bounded in-flight window
+cfg.frameResultTimeoutSeconds = 15;    % oldest unanswered frame timeout
+cfg.maxInflightFrames  = 2;            % <=2 frames outstanding; choose 1 for safest
+cfg.stopOnMissingResult = true;        % stop to prevent further frame misalignment
+cfg.verboseObjects     = false;        % 200 frames: avoid thousands of log lines
+cfg.strictSourcePort   = true;
+cfg.plotResults        = true;        % live at frame boundaries and result waits
+cfg.plotCumulative     = true;
+cfg.frameBrowser       = true;         % live slider and latest follow
+cfg.enableMouseRotate = false;         % XY plane: use MATLAB zoom/pan instead
+cfg.annotateMaxPoints = 16;
+cfg.yAxisMode          = 'signed';     % default Doppler signed -128..127
+cfg.zAxisMode          = 'signed';     % 'signed' (-8..7), 'raw' (0..255)
+% Original radar capture configuration. Override if acquisition differs.
+cfg.sampleRateHz        = 10e6;          % Fs = 10 MHz
+cfg.slopeHzPerSecond    = 120e12;        % 120 MHz/us
+cfg.carrierFrequencyHz  = 77e9;          % 77 GHz
+cfg.idleTimeSeconds     = 94e-6;         % 94 us
+cfg.rampEndTimeSeconds  = 32.6e-6;       % 32.6 us
+cfg.lightSpeedMps       = 3e8;
+cfg.angleFFTSize        = 16;            % CPU1 16-point angle FFT (4 RX zero padded)
+cfg.rxAntennaSpacingM   = 0;             % 0 => lambda/2; needs real geometry
+cfg.angleSign           = 1;             % -1 mirrors map left/right
+cfg.angleOffsetDeg      = 0;             % orientation calibration (degrees)
+cfg.rangeBinCorrection  = 3;             % supplied RTL labels physical CUT r as mod(r-3,128)
+cfg.rangeOffsetMeters   = 0;             % optional range calibration
+cfg.mapMaxRangeMeters   = 0;             % 0 => inferred nonambiguous range
+cfg.markerMinArea       = 28;            % scatter point area (points^2)
+cfg.markerMaxArea       = 220;
+cfg.markerSpeedMaxMps   = 3;             % cap point area at abs(v)>=3 m/s
+
+cfg.saveFiles          = true;
+cfg.outputRoot         = pwd;
+cfg.keepTxPackets      = false;
+cfg.measurePacketGaps   = false;        % timing every UDP write slows long runs
+cfg.dryRun             = false;        % true: input/packing diagnostic only
+
+fields = fieldnames(overrides);
+for k=1:numel(fields)
+    assert(isfield(cfg,fields{k}), 'Unknown config: %s', fields{k});
+    if strcmp(fields{k},'sw')
+        assert(isstruct(overrides.sw) && isscalar(overrides.sw));
+        sn=fieldnames(overrides.sw);
+        for j=1:numel(sn)
+            assert(isfield(cfg.sw,sn{j}),'Unknown SW option: %s',sn{j});
+            cfg.sw.(sn{j})=overrides.sw.(sn{j});
+        end
+    else
+        cfg.(fields{k}) = overrides.(fields{k});
+    end
+end
+cfg.processingMode=validatestring(cfg.processingMode,{'sw','hw','compare'});
+runHw=~cfg.dryRun && any(strcmp(cfg.processingMode,{'hw','compare'}));
+runSw=~cfg.dryRun && any(strcmp(cfg.processingMode,{'sw','compare'}));
+validateattributes(cfg.sw.firstFrameId,{'numeric'},{'scalar','integer','>=',0,'<=',255});
+if strcmp(cfg.processingMode,'compare')
+    assert(cfg.numFrames<=256,'compare supports <=256 frames per run for unambiguous frame IDs.');
+end
+assert(cfg.angleFFTSize==16,'Supplied CPU1 uses a fixed 16-point angle FFT.');
+cfg.resultLabel=upper(cfg.processingMode);
+if runSw
+    warning('FMCW:FFTAssumptions', ...
+        ['SW FFT model=%s, scale=[%g,%g]. FFT IP internal rounding/scaling is unknown; ' ...
+         'full-chain bit equivalence is NOT claimed. See README_KO.md.'], ...
+        cfg.sw.fftModel,cfg.sw.rangeScale,cfg.sw.dopplerScale);
+end
+cfg.iqOrder = validatestring(cfg.iqOrder,{'I_LOW_Q_HIGH','I_HIGH_Q_LOW'});
+cfg.yAxisMode = validatestring(cfg.yAxisMode,{'raw','signed'});
+cfg.zAxisMode = validatestring(cfg.zAxisMode,{'raw','signed'});
+validateattributes(cfg.startFrame,{'numeric'},{'scalar','integer','positive'});
+validateattributes(cfg.numFrames,{'numeric'},{'scalar','integer','positive'});
+validateattributes(cfg.rawChirps,{'numeric'},{'scalar','integer'});
+assert(any(cfg.rawChirps==[0,255,256]),'rawChirps must be 0,255,or 256.');
+validateattributes(cfg.interPacketPause,{'numeric'},{'scalar','nonnegative'});
+validateattributes(cfg.interFramePause,{'numeric'},{'scalar','nonnegative'});
+validateattributes(cfg.burstPackets,{'numeric'},{'scalar','positive','integer'});
+validateattributes(cfg.burstPauseSeconds,{'numeric'},{'scalar','nonnegative'});
+validateattributes(cfg.rxDrainEveryPackets,{'numeric'},{'scalar','positive','integer'});
+validateattributes(cfg.timeoutSeconds,{'numeric'},{'scalar','positive'});
+validateattributes(cfg.frameResultTimeoutSeconds,{'numeric'},{'scalar','positive'});
+validateattributes(cfg.maxInflightFrames,{'numeric'},{'scalar','integer','>=',1,'<=',3});
+assert(isscalar(cfg.measurePacketGaps),'measurePacketGaps must be scalar');
+validateattributes(cfg.annotateMaxPoints,{'numeric'},{'scalar','integer','nonnegative'});
+for param={'sampleRateHz','slopeHzPerSecond','carrierFrequencyHz', ...
+        'idleTimeSeconds','rampEndTimeSeconds','lightSpeedMps', ...
+        'markerMinArea','markerMaxArea','markerSpeedMaxMps'}
+    validateattributes(cfg.(param{1}),{'numeric'},{'scalar','positive','finite'});
+end
+validateattributes(cfg.rxAntennaSpacingM,{'numeric'},{'scalar','nonnegative','finite'});
+validateattributes(cfg.angleFFTSize,{'numeric'},{'scalar','integer','positive'});
+assert(any(cfg.angleSign==[-1 1]),'angleSign must be +1 or -1.');
+validateattributes(cfg.angleOffsetDeg,{'numeric'},{'scalar','finite'});
+validateattributes(cfg.rangeBinCorrection,{'numeric'},{'scalar','integer','finite'});
+validateattributes(cfg.rangeOffsetMeters,{'numeric'},{'scalar','finite'});
+validateattributes(cfg.mapMaxRangeMeters,{'numeric'},{'scalar','nonnegative','finite'});
+assert(cfg.markerMinArea<=cfg.markerMaxArea,'markerMinArea must <= markerMaxArea.');
+
+
+Nr=128; Nc=4; Nd=256;
+packetBytes=1024; packetsPerFrame=512; rxMaxBytes=1024; maxObjects=255;
+assert(Nr*Nc*Nd*4 == packetBytes*packetsPerFrame);
+% Geometry from the actual collection parameters, not an arbitrary XY scale.
+g.lambdaM=cfg.lightSpeedMps/cfg.carrierFrequencyHz;
+g.rangeBinMeters=cfg.sampleRateHz*cfg.lightSpeedMps/(2*cfg.slopeHzPerSecond*Nr);
+g.chirpPeriodSeconds=cfg.idleTimeSeconds+cfg.rampEndTimeSeconds;
+g.velocityBinMps=g.lambdaM/(2*Nd*g.chirpPeriodSeconds);
+g.maxUnambiguousRangeMeters=cfg.sampleRateHz*cfg.lightSpeedMps/(2*cfg.slopeHzPerSecond);
+g.maxUnambiguousSpeedMps=g.lambdaM/(4*g.chirpPeriodSeconds);
+if cfg.rxAntennaSpacingM==0
+    g.rxAntennaSpacingM=g.lambdaM/2;
+else
+    g.rxAntennaSpacingM=cfg.rxAntennaSpacingM;
+end
+if cfg.mapMaxRangeMeters==0
+    g.mapMaxRangeMeters=g.maxUnambiguousRangeMeters;
+else
+    g.mapMaxRangeMeters=cfg.mapMaxRangeMeters;
+end
+cfg.geometry=g;
+
+
+% ------------------------ Pick real DCA1000 ADC files --------------------
+inputPath = resolveBinPath(cfg.inputFile,'ADC .bin 파일 선택');
+if isempty(inputPath)
+    fprintf('ADC file chooser canceled. Nothing sent.\n');
+    out=[];
+    return;
+end
+fileMeta = dir(inputPath);
+assert(~isempty(fileMeta),'Input .bin not found: %s',inputPath);
+[rawChirps,frameBytes,availableFrames] = inferBinGeometry( ...
+    fileMeta.bytes,Nr,Nc,cfg.rawChirps);
+endFrame = cfg.startFrame + cfg.numFrames - 1;
+assert(endFrame<=availableFrames, ...
+    'Requested source frames %d..%d but file contains only %d.', ...
+    cfg.startFrame,endFrame,availableFrames);
+
+fprintf('\n=== DCA1000 4CH: %s -> XY METERS ===\n',upper(cfg.processingMode));
+fprintf('ADC file          : %s\n',inputPath);
+fprintf('Frames in file    : %d; selected %d..%d\n', ...
+    availableFrames,cfg.startFrame,endFrame);
+fprintf('Source chirps     : %d -> FPGA 256 (zero-pad if 255)\n',rawChirps);
+fprintf('Source dimensions : [128 samples, 4 RX, %d chirps] per frame\n',rawChirps);
+fprintf('UDP destination   : %s:%d, sender %s:%d\n', ...
+    cfg.fpgaIP,cfg.fpgaPort,cfg.pcIP,cfg.pcPort);
+fprintf('TX/frame          : 512 datagrams x 1024 bytes = 524288 bytes\n');
+fprintf('TX order          : chirp CH0+CH1, CH2+CH3, repeated 256 times\n');
+fprintf('RX               : variable 4*(N+1) bytes, 0 <= N <= 255\n');
+fprintf('Metric Range     : %.6f m/bin, max=%.3f m\n', ...
+    g.rangeBinMeters,g.maxUnambiguousRangeMeters);
+fprintf('Metric Velocity  : %.6f m/s/bin, max=+/-%.3f m/s\n', ...
+    g.velocityBinMps,g.maxUnambiguousSpeedMps);
+fprintf('Angle geometry   : lambda=%.6g m, RX spacing=%.6g m, FFT=%d, sign=%+d\n', ...
+    g.lambdaM,g.rxAntennaSpacingM,cfg.angleFFTSize,cfg.angleSign);
+fprintf('XY convention    : X=lateral, Y=forward; speed -> marker area\n');
+fprintf('TX pacing        : packetPause=%g s; %d packets/burst, burstPause=%g s\n', ...
+    cfg.interPacketPause,cfg.burstPackets,cfg.burstPauseSeconds);
+fprintf('Frame pacing     : boundedPipeline=%d, maxInflight=%d, timeout=%.1f s, stopOnTimeout=%d\n', ...
+    cfg.waitForEachResult,cfg.maxInflightFrames,cfg.frameResultTimeoutSeconds,cfg.stopOnMissingResult);
+if cfg.dryRun
+    fprintf('DRY RUN: parsing and packing only; FPGA UDP send/receive is disabled.\n');
+end
+
+fid = fopen(inputPath,'r','ieee-le');
+assert(fid>=0,'Cannot open main ADC file: %s',inputPath);
+closeInput = onCleanup(@() fclose(fid)); %#ok<NASGU>
+u=[];
+if runHw
+    assert(exist('udpport','file')~=0,'MATLAB udpport is required.');
+    u=udpport('datagram','IPV4', ...
+        'LocalHost',cfg.pcIP,'LocalPort',cfg.pcPort, ...
+        'Timeout',cfg.timeoutSeconds,'OutputDatagramSize',packetBytes);
+    closeSocket=onCleanup(@() delete(u)); %#ok<NASGU>
+    flush(u,'input');
+end
+
+% ------------------------ Results ----------------------------------------
+out=struct();
+out.mode = cfg.processingMode;
+out.cfg=cfg;
+out.inputFile=inputPath;
+out.availableFrames=availableFrames;
+out.rawChirps=rawChirps;
+out.sourceFrameIndices=cfg.startFrame:endFrame;
+out.txPacketsSent=0;
+out.txWriteCalls=0;                 % host API calls; distinct from datagrams
+out.txBytesSent=0;
+out.txFramesSent=0;
+out.txPacketsPrepared=0;
+out.txBytesPrepared=0;
+out.txPacketBytes=packetBytes;
+out.txPacketsPerFrame=packetsPerFrame;
+out.rxMaxPacketBytes=rxMaxBytes;
+out.rxPacketsExpected=cfg.numFrames;
+out.rxFrames=struct('frameId',{},'count',{}, ...
+    'x',{},'y',{},'yRaw',{},'ySigned',{},'z',{},'zRaw',{},'zSigned',{}, ...
+    'rangeBin',{},'dopplerRaw',{},'dopplerBin',{},'angleBin',{}, ...
+    'rangeMeters',{},'velocityMps',{},'angleDeg',{}, ...
+    'mapX',{},'mapY',{},'markerArea',{}, ...
+    'objectWords',{},'controlWord',{},'rawWords',{}, ...
+    'paddingNonzeroWords',{},'arrivalSeconds',{});
+out.txBurstsMs=nan(1,cfg.numFrames);
+out.txFrameEndSeconds=nan(1,cfg.numFrames);
+out.rxWaitSeconds=0;
+out.maxObservedInflight=0;
+out.stoppedDueToTimeout=false;
+out.txPacketStartGapUs=[];
+if cfg.measurePacketGaps
+    out.txPacketStartGapUs=nan(1,cfg.numFrames*(packetsPerFrame-1));
+end
+out.rxStats=struct('wrongSource',0,'wrongLength',0,'invalidControl',0, ...
+    'invalidObjectFrameId',0,'extraFrames',0,'receivedDatagrams',0);
+out.txPackets=cell(1,cfg.numFrames);
+out.frameRawSummary=zeros(cfg.numFrames,4); % per-CH maximum abs(I/Q) from raw ADC
+out.complete=false;
+out.isRealHardwareResult=runHw;
+out.outputDirectory='';
+out.swFrames=out.rxFrames;
+out.swDetails=cell(1,cfg.numFrames);
+out.swFrameSeconds=nan(1,cfg.numFrames);
+out.swFramesProcessed=0;
+out.fullChainBitExactVerified=false;
+
+% ------------------------ Real-time XY metric maps ------------------------
+% Create figures BEFORE TX. Decode RX during TX; draw at frame boundaries
+% and result waits so graphics cannot interrupt a packet burst.
+figures=gobjects(0);
+figureNames={};
+liveView=[]; swView=[];
+if cfg.plotResults && ~cfg.dryRun
+    plotCfg=cfg; if runHw, plotCfg.resultLabel='HW'; end
+    liveView=createLiveXYFigures(plotCfg);
+    figures(end+1)=liveView.browserFig; %#ok<AGROW>
+    figureNames{end+1}='live_frame_xy_meters.png'; %#ok<AGROW>
+    if isgraphics(liveView.cumulativeFig)
+        figures(end+1)=liveView.cumulativeFig; %#ok<AGROW>
+        figureNames{end+1}='all_frames_xy_meters.png'; %#ok<AGROW>
+    end
+    drawnow; % open both real-distance maps before first UDP TX
+end
+
+if runSw && runHw && cfg.plotResults
+    swCfg=cfg; swCfg.resultLabel='SW';
+    swView=createLiveXYFigures(swCfg);
+    figures(end+1)=swView.browserFig;
+    figureNames{end+1}='sw_live_frame_xy_meters.png';
+    if isgraphics(swView.cumulativeFig)
+        figures(end+1)=swView.cumulativeFig;
+        figureNames{end+1}='sw_all_frames_xy_meters.png';
+    end
+end
+startTimer=tic;
+gapIndex=0;
+plottedFrames=0;
+useBatchedTx=(cfg.interPacketPause==0 && ~cfg.measurePacketGaps);
+if runHw && useBatchedTx
+    fprintf('TX mode: batched writes, no per-packet gap guarantee; datagrams remain 1024 B.\n');
+elseif runHw
+    fprintf('TX mode: individual writes (packet pacing or gap measurement enabled).\n');
+end
+for f=1:cfg.numFrames
+    % Result-controlled two-frame pipeline: the input DDR ring has limited
+    % space; never send arbitrary numbers of complete frames without replies.
+    % Count ACKs only as successfully decoded FPGA result packets.
+    if runHw && cfg.waitForEachResult
+        while (out.txFramesSent - numel(out.rxFrames)) >= cfg.maxInflightFrames
+            drainRx();
+            serviceLivePlot();
+            if (out.txFramesSent - numel(out.rxFrames)) < cfg.maxInflightFrames
+                break;
+            end
+            oldestPending=numel(out.rxFrames)+1;
+            oldestSentAt=out.txFrameEndSeconds(oldestPending);
+            if isfinite(oldestSentAt) && (toc(startTimer)-oldestSentAt) >= cfg.frameResultTimeoutSeconds
+                warning('FPGA result timeout: oldest unacknowledged TX frame %d; RX=%d, TX=%d.', ...
+                    oldestPending,numel(out.rxFrames),out.txFramesSent);
+                if cfg.stopOnMissingResult
+                    out.stoppedDueToTimeout=true;
+                else
+                    % Explicit opt-out permits continued sending, but risks overflow.
+                    cfg.waitForEachResult=false;
+                end
+                break;
+            end
+            tWait=tic;
+            pause(0.002);
+            out.rxWaitSeconds=out.rxWaitSeconds+toc(tWait);
+        end
+        if out.stoppedDueToTimeout
+            fprintf('STOP: avoiding input FIFO/ring overflow after unacknowledged frame.\n');
+            break;
+        end
+    end
+    fileFrame=cfg.startFrame+f-1;
+    frameIQ=readDcaFrame(fid,fileFrame,frameBytes,Nr,Nc,rawChirps);
+    % Use the original signed int16 ADC samples as-is.
+    % readDcaFrame already returns values within the int16 range.
+
+    % 255 chirps -> 256: append one all-zero chirp to ALL 4 receiver channels.
+    if rawChirps==255
+        padded=complex(zeros(Nr,Nd,Nc));
+        padded(:,1:255,:)=frameIQ;
+        frameIQ=padded;
+    end
+    for ch=1:Nc
+        channelData=frameIQ(:,:,ch);
+        out.frameRawSummary(f,ch)=max([abs(real(channelData(:)));abs(imag(channelData(:)))]);
+    end
+
+    txI=int16(real(frameIQ));
+    txQ=int16(imag(frameIQ));
+    txWords=packIQ32(txI,txQ,cfg.iqOrder);
+    % Fast vectorized preparation: 4 x 128 x 256 IQ words -> 512 UDP
+    % payloads, without 512 separate packLE() function calls per frame.
+    % Packet 2*c+1: CH0[128],CH1[128]; Packet 2*c+2: CH2[128],CH3[128].
+    packetWords=zeros(256,packetsPerFrame,'uint32');
+    packetWords(1:128,1:2:end)=txWords(:,:,1);
+    packetWords(129:256,1:2:end)=txWords(:,:,2);
+    packetWords(1:128,2:2:end)=txWords(:,:,3);
+    packetWords(129:256,2:2:end)=txWords(:,:,4);
+    packets=reshape(packLE(packetWords),packetBytes,packetsPerFrame);
+    clear packetWords;
+    assert(isequal(size(packets),[1024,512]));
+    out.txPacketsPrepared=out.txPacketsPrepared+packetsPerFrame;
+    out.txBytesPrepared=out.txBytesPrepared+packetBytes*packetsPerFrame;
+    if cfg.keepTxPackets
+        out.txPackets{f}=packets;
+    end
+
+    % First two packet-word samples make ordering easy to audit.
+    p0words=unpackLE32(packets(:,1));
+    p1words=unpackLE32(packets(:,2));
+    assert(isequal(p0words(:), [txWords(:,1,1);txWords(:,1,2)]), ...
+        'CH0/CH1 packet ordering mismatch');
+    assert(isequal(p1words(:), [txWords(:,1,3);txWords(:,1,4)]), ...
+        'CH2/CH3 packet ordering mismatch');
+    fprintf('FILE frame %d -> TX frame %d/%d; CH0..CH3 max |IQ| = [%g %g %g %g]\n', ...
+        fileFrame,f,cfg.numFrames,out.frameRawSummary(f,:));
+    fprintf('  First words (RX0/RX1/RX2/RX3): %08X %08X %08X %08X\n', ...
+        p0words(1),p0words(129),p1words(1),p1words(129));
+
+    if cfg.dryRun
+        continue; % prepared counters are updated; transmitted counters stay 0
+    end
+
+    if runSw
+        swTimer=tic;
+        swId=mod(cfg.sw.firstFrameId+f-1,256);
+        detail=fmcw_sw_pipeline(txWords,swId,cfg.sw);
+        [swFrame,reason]=decodeVariablePacket(detail.udpBytes,maxObjects,cfg);
+        assert(isempty(reason),'SW packet failed decoder: %s',reason);
+        swFrame.arrivalSeconds=toc(startTimer);
+        out.swFrames(end+1)=swFrame;
+        out.swDetails{f}=detail;
+        out.swFrameSeconds(f)=toc(swTimer);
+        out.swFramesProcessed=f;
+        fprintf('  SW: detected=[%d %d %d %d], saved=[%d %d %d %d], intersection=%d, UDP=%d\n', ...
+            detail.channelDetected,detail.channelSaved,detail.recordCount,detail.udpCount);
+        if ~runHw
+            out.rxFrames(end+1)=swFrame; % reuse the existing metric map/browser
+            serviceLivePlot();
+        elseif cfg.plotResults
+            swView=pushLiveXY(swView,out.swFrames,swFrame,cfg);
+        end
+    end
+    if ~runHw, continue; end
+
+    frameTimer=tic;
+    if useBatchedTx
+        p=1;
+        while p<=packetsPerFrame
+            % Do not cross either a requested RX-service or burst boundary.
+            n=min([packetsPerFrame-p+1, ...
+                cfg.burstPackets-mod(p-1,cfg.burstPackets), ...
+                cfg.rxDrainEveryPackets-mod(p-1,cfg.rxDrainEveryPackets)]);
+            lastPacket=p+n-1;
+            % Column-major flattening preserves packet order and byte order.
+            % OutputDatagramSize=1024 makes n separate UDP datagrams, NOT
+            % one oversized datagram. This does not pace individual packets.
+            payload=reshape(packets(:,p:lastPacket),1,[]);
+            write(u,payload,'uint8',cfg.fpgaIP,cfg.fpgaPort);
+            out.txWriteCalls=out.txWriteCalls+1;
+            out.txPacketsSent=out.txPacketsSent+n;
+            out.txBytesSent=out.txBytesSent+n*packetBytes;
+            if mod(lastPacket,cfg.rxDrainEveryPackets)==0
+                drainRx();
+            end
+            if cfg.burstPauseSeconds>0 && ...
+                    mod(lastPacket,cfg.burstPackets)==0 && lastPacket<packetsPerFrame
+                pause(cfg.burstPauseSeconds);
+            end
+            p=lastPacket+1;
+        end
+    else
+        lastStart=NaN;
+        packetStartTimer=tic;
+        for p=1:packetsPerFrame
+            % MATLAB pause(100e-6) is not a reliable microsecond scheduler.
+            % Limit start-to-start writes to at least the requested interval.
+            if p>1 && cfg.interPacketPause>0
+                while toc(packetStartTimer) < cfg.interPacketPause
+                    % deliberate short spin; write overhead may already exceed 100 us
+                end
+            end
+            packetStartTimer=tic;
+            if cfg.measurePacketGaps,tStart=toc(startTimer);end
+            write(u,packets(:,p).','uint8',cfg.fpgaIP,cfg.fpgaPort);
+            out.txWriteCalls=out.txWriteCalls+1;
+            out.txPacketsSent=out.txPacketsSent+1;
+            out.txBytesSent=out.txBytesSent+packetBytes;
+            if cfg.measurePacketGaps
+                if ~isnan(lastStart)
+                    gapIndex=gapIndex+1;
+                    out.txPacketStartGapUs(gapIndex)=(tStart-lastStart)*1e6;
+                end
+                lastStart=tStart;
+            end
+            if mod(p,cfg.rxDrainEveryPackets)==0
+                drainRx();
+            end
+            if cfg.burstPauseSeconds>0 && mod(p,cfg.burstPackets)==0 && p<packetsPerFrame
+                pause(cfg.burstPauseSeconds);
+            end
+        end
+    end
+    out.txFramesSent=f;
+    out.txBurstsMs(f)=toc(frameTimer)*1000;
+    out.txFrameEndSeconds(f)=toc(startTimer);
+    drainRx();
+    serviceLivePlot();
+    out.maxObservedInflight=max(out.maxObservedInflight, ...
+        out.txFramesSent-numel(out.rxFrames));
+    fprintf('  TX done: 512 packets in %.1f ms; RX=%d, in-flight=%d\n', ...
+        out.txBurstsMs(f),numel(out.rxFrames), ...
+        out.txFramesSent-numel(out.rxFrames));
+
+    % No per-frame blocking wait here. The bounded window before NEXT TX
+    % keeps at most cfg.maxInflightFrames outstanding. Receive and plot live.
+    if f<cfg.numFrames && cfg.interFramePause>0
+        waitTimer=tic;
+        while toc(waitTimer)<cfg.interFramePause
+            drainRx();
+            serviceLivePlot();
+            pause(0.002);
+        end
+    end
+end
+
+if runHw
+    % Final drain waits for ALL actually transmitted frame results,
+    % not only a fixed 8 seconds and not for unsent frames after timeout.
+    finalWait=tic;
+    while numel(out.rxFrames)<out.txFramesSent
+        drainRx();
+        serviceLivePlot();
+        if numel(out.rxFrames)>=out.txFramesSent
+            break;
+        end
+        if toc(finalWait)>=cfg.frameResultTimeoutSeconds
+            warning('Final receive timeout: TX frames=%d, RX frames=%d.', ...
+                out.txFramesSent,numel(out.rxFrames));
+            break;
+        end
+        tWait=tic;
+        pause(0.002);
+        out.rxWaitSeconds=out.rxWaitSeconds+toc(tWait);
+    end
+    drainRx();
+    serviceLivePlot();
+end
+out.txPacketStartGapUs=out.txPacketStartGapUs(1:gapIndex);
+out.elapsedSeconds=toc(startTimer);
+out.rxStats.missingFrames=max(0,cfg.numFrames-numel(out.rxFrames));
+out.rxStats.frameIdDiscontinuities=0;
+if ~isempty(out.rxFrames)
+    actualIds=[out.rxFrames.frameId];
+    expectedIds=mod(actualIds(1)+(0:numel(actualIds)-1),256);
+    out.rxStats.frameIdDiscontinuities=nnz(actualIds~=expectedIds);
+end
+out.complete=~cfg.dryRun && numel(out.rxFrames)==cfg.numFrames && ...
+    out.rxStats.frameIdDiscontinuities==0 && ...
+    out.rxStats.wrongLength==0 && out.rxStats.invalidControl==0 && ...
+    out.rxStats.invalidObjectFrameId==0 && out.rxStats.extraFrames==0;
+
+fprintf('\n=== %s results (header + variable object count) ===\n',upper(cfg.processingMode));
+fprintf('Transmitted 4CH frames = %d / %d\n',out.txFramesSent,cfg.numFrames);
+fprintf('Prepared packets = %d; transmitted packets = %d\n', ...
+    out.txPacketsPrepared,out.txPacketsSent);
+fprintf('Host UDP write calls = %d (datagrams sent = %d)\n', ...
+    out.txWriteCalls,out.txPacketsSent);
+fprintf('Valid result frames = %d / %d, packet-format-complete=%d\n', ...
+    numel(out.rxFrames),cfg.numFrames,out.complete);
+fprintf('WrongLen=%d BadControl=%d BadObjectFrame=%d ExtraFrames=%d WrongSource=%d\n', ...
+    out.rxStats.wrongLength,out.rxStats.invalidControl, ...
+    out.rxStats.invalidObjectFrameId,out.rxStats.extraFrames,out.rxStats.wrongSource);
+fprintf('Missing result frames=%d, sequential Frame-ID discontinuities=%d\n', ...
+    out.rxStats.missingFrames,out.rxStats.frameIdDiscontinuities);
+if runHw
+    fprintf('Total=%.2f s; TX burst avg=%.1f ms; RX wait=%.2f s; peak in-flight=%d\n', ...
+        out.elapsedSeconds,mean(out.txBurstsMs(isfinite(out.txBurstsMs))), ...
+        out.rxWaitSeconds,out.maxObservedInflight);
+else
+    fprintf('Total=%.2f s; SW frames processed=%d\n',out.elapsedSeconds,out.swFramesProcessed);
+end
+for k=1:numel(out.rxFrames)
+    fr=out.rxFrames(k);
+    fprintf('FRAME id=%3d, N=%3d, bytes=%d\n',fr.frameId,fr.count,4*(fr.count+1));
+    if cfg.verboseObjects
+        for j=1:fr.count
+            fprintf('  [%3d] %08X X=%3d Yraw=%3d Ysigned=%+4d Zsigned=%+3d\n', ...
+                j,fr.objectWords(j),fr.x(j),fr.yRaw(j),fr.ySigned(j),fr.zSigned(j));
+        end
+    end
+end
+
+% Physical coordinates and Doppler-derived sizes, one row per detected object.
+% The retained raw fields are the received protocol bytes, not metric XY.
+out.points=buildMetricPointTable(out.rxFrames);
+out.swPoints=buildMetricPointTable(out.swFrames);
+out.comparison=table();
+if runHw && runSw
+    out.comparison=fmcw_compare_frames(out.swFrames,out.rxFrames);
+    disp(out.comparison);
+end
+
+% ------------------------ Real-time plot summary --------------------------
+% Visualizers updated at frame boundaries and result waits after RX decoding.
+% Retained figure handles support live display and browsing received frame history.
+if cfg.plotResults && ~cfg.dryRun && ~isempty(liveView)
+    fprintf('LIVE XY meters: retained %d valid result frames for live view and browsing.\n', ...
+        numel(out.rxFrames));
+end
+
+% ------------------------ Persist ----------------------------------------
+if cfg.saveFiles
+    folder=fullfile(cfg.outputRoot, ...
+        ['fmcw_4ch_bin_xy_' datestr(now,'yyyymmdd_HHMMSS_FFF')]);
+    [ok,msg]=mkdir(folder);
+    assert(ok,'Cannot create output folder: %s',msg);
+    out.outputDirectory=folder;
+    save(fullfile(folder,'fmcw_4ch_bin_xy_result.mat'),'out','-v7.3');
+    writetable(out.points,fullfile(folder,'detections_xy_meters.csv'));
+    if runSw, writetable(out.swPoints,fullfile(folder,'sw_detections_xy_meters.csv')); end
+    if runHw && runSw, writetable(out.comparison,fullfile(folder,'hw_sw_comparison.csv')); end
+    for k=1:numel(figures)
+        if isgraphics(figures(k))
+            exportgraphics(figures(k),fullfile(folder,figureNames{k}),'Resolution',150);
+        end
+    end
+    fprintf('Saved: %s\n',folder);
+end
+
+% ------------------------ Nested UDP RX ----------------------------------
+    function drainRx()
+        if ~runHw, return; end
+        available=double(u.NumDatagramsAvailable);
+        if available==0,return;end
+        % Read only the current queue snapshot: do not wait for future packets.
+        rx=read(u,available,'uint8');
+        for i=1:numel(rx)
+            out.rxStats.receivedDatagrams=out.rxStats.receivedDatagrams+1;
+            senderIp=char(rx(i).SenderAddress);
+            senderPort=double(rx(i).SenderPort);
+            if ~strcmp(senderIp,cfg.fpgaIP) || ...
+                    (cfg.strictSourcePort && senderPort~=cfg.fpgaPort)
+                out.rxStats.wrongSource=out.rxStats.wrongSource+1;
+                continue;
+            end
+            bytes=reshape(uint8(rx(i).Data),1,[]);
+            if numel(bytes)<4 || numel(bytes)>rxMaxBytes || mod(numel(bytes),4)~=0
+                out.rxStats.wrongLength=out.rxStats.wrongLength+1;
+                fprintf('RX WARN invalid length: %d B\n',numel(bytes));
+                continue;
+            end
+            [fr,reason]=decodeVariablePacket(bytes,maxObjects,cfg);
+            if ~isempty(reason)
+                if strcmp(reason,'object-frame-id-mismatch')
+                    out.rxStats.invalidObjectFrameId=out.rxStats.invalidObjectFrameId+1;
+                else
+                    out.rxStats.invalidControl=out.rxStats.invalidControl+1;
+                end
+                fprintf('RX WARN invalid format: %s\n',reason);
+                continue;
+            end
+            if numel(out.rxFrames)>=cfg.numFrames
+                out.rxStats.extraFrames=out.rxStats.extraFrames+1;
+                continue;
+            end
+            fr.arrivalSeconds=toc(startTimer);
+            out.rxFrames(end+1)=fr; %#ok<AGROW>
+            fprintf('RX FPGA result: frameId=%d, N=%d, elapsed=%.3f s\n', ...
+                fr.frameId,fr.count,fr.arrivalSeconds);
+        end
+    end
+
+    function serviceLivePlot()
+        % No graphics in drainRx(): retain every result, then update once.
+        n=numel(out.rxFrames);
+        if cfg.plotResults && ~isempty(liveView) && n>plottedFrames
+            liveView=pushLiveXY(liveView,out.rxFrames, ...
+                out.rxFrames(plottedFrames+1:n),cfg);
+            plottedFrames=n;
+        end
+    end
+end
+
+% ======================== Helpers =========================================
+function path=resolveBinPath(configuredPath,dialogTitle)
+if ~isempty(configuredPath)
+    path=char(configuredPath);
+    assert(isfile(path),'File not found: %s',path);
+    return;
+end
+[file,folder]=uigetfile('*.bin',dialogTitle);
+if isequal(file,0)
+    path='';
+else
+    path=fullfile(folder,file);
+end
+end
+
+function [chirps,frameBytes,numFrames]=inferBinGeometry(fileBytes,Nr,Nc,forced)
+% 4 int16 per 2 complex samples => 4 bytes / complex IQ sample.
+candidates=[255,256];
+if forced~=0,candidates=forced;end
+possible=[];
+for v=candidates
+    bytes=Nr*Nc*v*4;
+    if mod(fileBytes,bytes)==0 && fileBytes>=bytes
+        possible(end+1)=v; %#ok<AGROW>
+    end
+end
+assert(~isempty(possible), ...
+    'File size %d does not divide by 255/256 chirp frame bytes. Check DCA1000 format.', ...
+    fileBytes);
+if numel(possible)>1
+    warning('File size matches both 255 and 256 chirps; auto selecting 256. Set rawChirps explicitly.');
+    chirps=256;
+else
+    chirps=possible(1);
+end
+frameBytes=Nr*Nc*chirps*4;
+numFrames=fileBytes/frameBytes;
+end
+
+function frameIQ=readDcaFrame(fid,frameIndex,frameBytes,Nr,Nc,chirps)
+assert(fseek(fid,(frameIndex-1)*frameBytes,'bof')==0, ...
+    'fseek failed at frame %d',frameIndex);
+raw=fread(fid,frameBytes/2,'int16=>int16');
+assert(numel(raw)==frameBytes/2, 'Truncated ADC file at frame %d.',frameIndex);
+% Original reference: reshape(raw,4,[]) then rows 1:2=I, rows 3:4=Q.
+raw=reshape(double(raw),4,[]);
+realPair=reshape(raw(1:2,:),[],1);
+imagPair=reshape(raw(3:4,:),[],1);
+complexSamples=complex(realPair,imagPair);
+frameIQ=permute(reshape(complexSamples,[Nr,Nc,chirps]),[1 3 2]);
+end
+
+function words=packIQ32(iSigned,qSigned,iqOrder)
+iBits=reshape(typecast(iSigned(:),'uint16'),size(iSigned));
+qBits=reshape(typecast(qSigned(:),'uint16'),size(qSigned));
+if strcmp(iqOrder,'I_LOW_Q_HIGH')
+    words=bitor(uint32(iBits),bitshift(uint32(qBits),16));
+else
+    words=bitor(bitshift(uint32(iBits),16),uint32(qBits));
+end
+end
+
+function bytes=packLE(values)
+[~,~,endian]=computer;
+if endian=='B',values=swapbytes(values);end
+bytes=reshape(typecast(values(:),'uint8'),1,[]);
+end
+
+function words=unpackLE32(bytes)
+words=reshape(typecast(reshape(uint8(bytes),1,[]),'uint32'),[],1);
+[~,~,endian]=computer;
+if endian=='B',words=swapbytes(words);end
+end
+
+function [decoded,reason]=decodeVariablePacket(bytes,maxObjects,cfg)
+reason='';decoded=[];
+if numel(bytes)<4 || numel(bytes)>1024 || mod(numel(bytes),4)~=0
+    reason='bad-size';return;
+end
+words=unpackLE32(bytes);
+control=words(1);
+frameId=double(bitand(bitshift(control,-24),uint32(255)));
+marker=double(bitand(bitshift(control,-16),uint32(255)));
+n=double(bitand(control,uint32(65535)));
+if marker~=255 || n>maxObjects
+    reason=sprintf('bad-control marker=0x%02X count=%d',marker,n);return;
+end
+if numel(words)~=n+1
+    reason=sprintf('count-length-mismatch n=%d words=%d',n,numel(words));return;
+end
+objects=reshape(words(2:n+1),[],1);
+objectFrame=double(bitand(bitshift(objects,-24),uint32(255)));
+if any(objectFrame~=frameId)
+    reason='object-frame-id-mismatch';return;
+end
+x=double(bitand(bitshift(objects,-16),uint32(255)));
+yRaw=double(bitand(bitshift(objects,-8),uint32(255)));
+zRaw=double(bitand(objects,uint32(255)));
+ySigned=mod(yRaw+128,256)-128;
+zSigned=mod(zRaw+128,256)-128;
+if strcmp(cfg.yAxisMode,'raw'),y=yRaw;else,y=ySigned;end
+if strcmp(cfg.zAxisMode,'raw'),z=zRaw;else,z=zSigned;end
+[rangeMeters,velocityMps,angleDeg,mapX,mapY,markerArea]= ...
+    binToMetricXY(x,ySigned,zSigned,cfg);
+decoded=struct('frameId',frameId,'count',n, ...
+    'x',x,'y',y,'yRaw',yRaw,'ySigned',ySigned, ...
+    'z',z,'zRaw',zRaw,'zSigned',zSigned, ...
+    'rangeBin',x,'dopplerRaw',yRaw,'dopplerBin',ySigned,'angleBin',zSigned, ...
+    'rangeMeters',rangeMeters,'velocityMps',velocityMps,'angleDeg',angleDeg, ...
+    'mapX',mapX,'mapY',mapY,'markerArea',markerArea, ...
+    'objectWords',objects,'controlWord',control,'rawWords',words(:), ...
+    'paddingNonzeroWords',0,'arrivalSeconds',NaN);
+end
+
+function [r,v,angleDeg,x,y,markerArea]=binToMetricXY(rangeBin,dopplerSigned,angleSigned,cfg)
+% Physical distance/velocity axes from original measurement parameters.
+g=cfg.geometry;
+correctedBin=mod(rangeBin(:)+cfg.rangeBinCorrection,128);
+r=correctedBin*g.rangeBinMeters + cfg.rangeOffsetMeters;
+v=dopplerSigned(:)*g.velocityBinMps;
+% ULA steering law: sin(theta)=spatial-bin*lambda/(Nfft*d).
+sinTheta=cfg.angleSign*angleSigned(:)*g.lambdaM/ ...
+    (cfg.angleFFTSize*g.rxAntennaSpacingM);
+if any(abs(sinTheta)>1+1e-8)
+    warning('Angle FFT bin exceeds physical ULA sin(theta) range; clipping to +/-1.');
+end
+sinTheta=max(-1,min(1,sinTheta));
+angleDeg=asind(sinTheta)+cfg.angleOffsetDeg;
+x=r.*sind(angleDeg);      % lateral meters; sign depends on RX order
+y=r.*cosd(angleDeg);     % forward meters, zero-angle is boresight
+speedFraction=min(abs(v)/cfg.markerSpeedMaxMps,1);
+markerArea=cfg.markerMinArea + ...
+    (cfg.markerMaxArea-cfg.markerMinArea).*speedFraction;
+end
+
+function configureXYMap(ax,cfg)
+% Top-down Cartesian range-angle map. Equal axis units preserve distance.
+g=cfg.geometry;
+rMax=g.mapMaxRangeMeters;
+hold(ax,'on');grid(ax,'on');box(ax,'on');
+xlim(ax,[-rMax rMax]);ylim(ax,[0 rMax]);
+axis(ax,'equal');
+xlabel(ax,'Lateral X (m)');
+ylabel(ax,'Forward Y (m)');
+title(ax,['Waiting for ' cfg.resultLabel ' radar results']);
+set(ax,'FontSize',11);
+
+% Forward half-plane range rings and bearing rays.
+phi=linspace(-pi/2,pi/2,181);
+step=chooseRangeRingStep(rMax);
+for rad=step:step:rMax
+    hLine=plot(ax,rad*sin(phi),rad*cos(phi),'-', ...
+        'Color',[.82 .86 .89],'LineWidth',.7);
+    set(hLine,'HandleVisibility','off');
+    text(ax,.05*rMax,rad,sprintf('%.1fm',rad), ...
+        'FontSize',8,'Color',[.50 .55 .59]);
+end
+for deg=[-60 -30 0 30 60]
+    a=deg*pi/180;
+    hLine=plot(ax,[0 rMax*sin(a)],[0 rMax*cos(a)],':', ...
+        'Color',[.80 .84 .86],'LineWidth',.8);
+    set(hLine,'HandleVisibility','off');
+end
+p=plot(ax,0,0,'^','MarkerSize',10,'MarkerFaceColor','k', ...
+    'MarkerEdgeColor','k');
+set(p,'HandleVisibility','off');
+text(ax,0,.02*rMax,'Radar','HorizontalAlignment','center', ...
+    'FontSize',9,'FontWeight','bold');
+colormap(ax,turbo(256));
+caxis(ax,[-g.maxUnambiguousSpeedMps,g.maxUnambiguousSpeedMps]);
+cb=colorbar(ax);cb.Label.String='Signed radial velocity (m/s)';
+end
+
+function step=chooseRangeRingStep(rMax)
+% For 12.5 m display this creates 2 m range rings.
+if rMax<=5,step=1;
+elseif rMax<=20,step=2;
+elseif rMax<=50,step=5;
+else,step=10;
+end
+end
+
+function h=createLiveXYFigures(cfg)
+fig=figure('Name',[cfg.resultLabel ' Real ADC - LIVE XY distance map (meters)'], ...
+    'Color','w','Position',[80,80,1000,750]);
+ax=axes('Parent',fig,'Position',[.09 .19 .72 .74]);
+configureXYMap(ax,cfg);
+p=scatter(ax,nan,nan,45,nan,'filled', ...
+    'MarkerEdgeColor',[.17 .19 .24]);
+hTitle=title(ax,['WAITING FOR ' cfg.resultLabel ' RESULT']);
+hEmpty=text(ax,0,.55*cfg.geometry.mapMaxRangeMeters, ...
+    ['WAITING FOR ' cfg.resultLabel ' RESULT'],'HorizontalAlignment','center', ...
+    'FontSize',12,'FontWeight','bold');
+hInfo=uicontrol(fig,'Style','text','Units','normalized', ...
+    'Position',[.19 .105 .65 .037],'BackgroundColor',[1 1 1], ...
+    'FontSize',11,'String',sprintf('RX 0 / %d',cfg.numFrames));
+hSlider=uicontrol(fig,'Style','slider','Units','normalized', ...
+    'Position',[.16 .06 .63 .035], ...
+    'Min',1,'Max',2,'Value',1,'Enable','off', ...
+    'Callback',@(src,~) chooseLiveFrame(fig,round(get(src,'Value'))));
+uicontrol(fig,'Style','pushbutton','String','<','Units','normalized', ...
+    'Position',[.09 .055 .06 .045], ...
+    'Callback',@(~,~) chooseLiveFrame(fig,getappdata(fig,'displayIndex')-1));
+uicontrol(fig,'Style','pushbutton','String','>','Units','normalized', ...
+    'Position',[.80 .055 .06 .045], ...
+    'Callback',@(~,~) chooseLiveFrame(fig,getappdata(fig,'displayIndex')+1));
+uicontrol(fig,'Style','pushbutton','String','LIVE','Units','normalized', ...
+    'Position',[.87 .055 .07 .045], ...
+    'Callback',@(~,~) resumeLiveFrame(fig));
+setappdata(fig,'displayIndex',1);
+setappdata(fig,'frameBrowserData',struct('frames',[], ...
+    'points',p,'title',hTitle,'empty',hEmpty,'info',hInfo, ...
+    'slider',hSlider,'following',true,'label',cfg.resultLabel));
+% XY map uses standard MATLAB Zoom/Pan toolbar, not 3D rotation.
+h=struct('browserFig',fig,'cumulativeFig',gobjects(1), ...
+    'cumulativePoints',gobjects(1), ...
+    'cumX',[],'cumY',[],'cumVelocity',[],'cumSizes',[]);
+if cfg.plotCumulative
+    figAll=figure('Name',[cfg.resultLabel ' Real ADC - LIVE XY / All frames'], ...
+        'Color','w','Position',[170,120,1000,750]);
+    axAll=axes('Parent',figAll,'Position',[.09 .13 .72 .77]);
+    configureXYMap(axAll,cfg);
+    pp=scatter(axAll,nan,nan,45,nan,'filled', ...
+        'MarkerEdgeColor',[.17 .19 .24]);
+    title(axAll,'LIVE accumulated detections - 0 frames / 0 points');
+    h.cumulativeFig=figAll;
+    h.cumulativePoints=pp;
+end
+end
+
+function h=pushLiveXY(h,frames,fr,~)
+% fr contains ALL newly accepted results since the last display update.
+if isempty(h),return;end
+if isgraphics(h.browserFig)
+    fig=h.browserFig;
+    b=getappdata(fig,'frameBrowserData');
+    if ~isempty(b)
+        b.frames=frames;
+        n=numel(frames);
+        set(b.slider,'Min',1,'Max',max(n,2));
+        if n>1
+            set(b.slider,'Enable','on', ...
+                'SliderStep',[1/(n-1),min(10/(n-1),1)]);
+        else
+            set(b.slider,'Enable','off');
+        end
+        setappdata(fig,'frameBrowserData',b);
+        if b.following
+            updateFrameBrowser(fig,n,false);
+        else
+            idx=min(max(1,getappdata(fig,'displayIndex')),n);
+            updateFrameBrowser(fig,idx,false);
+        end
+    end
+end
+if isgraphics(h.cumulativeFig) && isgraphics(h.cumulativePoints)
+    if any([fr.count]>0)
+        h.cumX=[h.cumX;vertcat(fr.mapX)];
+        h.cumY=[h.cumY;vertcat(fr.mapY)];
+        h.cumVelocity=[h.cumVelocity;vertcat(fr.velocityMps)];
+        h.cumSizes=[h.cumSizes;vertcat(fr.markerArea)];
+        set(h.cumulativePoints,'XData',h.cumX,'YData',h.cumY, ...
+            'SizeData',h.cumSizes,'CData',h.cumVelocity);
+    end
+    ax=get(h.cumulativePoints,'Parent');
+    title(ax,sprintf('LIVE accumulated - %d frames, %d detections (last ID=%d)', ...
+        numel(frames),numel(h.cumX),fr(end).frameId));
+end
+drawnow limitrate;
+end
+
+function updateFrameBrowser(fig,frameIndex,renderNow)
+% Keep zoom/pan state as received frames update.
+if nargin<3,renderNow=true;end
+if ~isgraphics(fig),return;end
+b=getappdata(fig,'frameBrowserData');
+if isempty(b) || isempty(b.frames),return;end
+n=numel(b.frames);
+frameIndex=max(1,min(n,round(frameIndex)));
+fr=b.frames(frameIndex);
+set(b.points,'XData',fr.mapX(:),'YData',fr.mapY(:), ...
+    'CData',fr.velocityMps(:),'SizeData',fr.markerArea(:), ...
+    'Visible',onoff(fr.count>0));
+set(b.empty,'String','NO DETECTIONS','Visible',onoff(fr.count==0));
+set(b.title,'String',sprintf('4CH %s detections - frame %d, N=%d', ...
+    b.label,fr.frameId,fr.count));
+if b.following,mode='LIVE';else,mode='HISTORY';end
+set(b.info,'String',sprintf('%s | RX %d / %d | frame ID %d | N=%d | size=|speed|', ...
+    mode,frameIndex,n,fr.frameId,fr.count));
+set(b.slider,'Value',frameIndex);
+setappdata(fig,'displayIndex',frameIndex);
+if renderNow,drawnow limitrate;end
+end
+
+function result=onoff(test)
+if test,result='on';else,result='off';end
+end
+
+function chooseLiveFrame(fig,idx)
+if ~isgraphics(fig),return;end
+b=getappdata(fig,'frameBrowserData');
+if isempty(b) || isempty(b.frames),return;end
+b.following=false;
+setappdata(fig,'frameBrowserData',b);
+updateFrameBrowser(fig,idx);
+end
+
+function resumeLiveFrame(fig)
+if ~isgraphics(fig),return;end
+b=getappdata(fig,'frameBrowserData');
+if isempty(b),return;end
+b.following=true;
+setappdata(fig,'frameBrowserData',b);
+if ~isempty(b.frames),updateFrameBrowser(fig,numel(b.frames));end
+end
+
+function T=buildMetricPointTable(frames)
+% Export positions together with unchanged received indices for auditing.
+varNames={'RxSequence','FrameID','RangeBin','DopplerSignedBin', ...
+    'AngleSignedBin','RangeMeters','VelocityMps','AngleDeg', ...
+    'LateralXMeters','ForwardYMeters','MarkerArea'};
+N=sum([frames.count]);
+m=zeros(N,numel(varNames));
+row=0;
+for k=1:numel(frames)
+    fr=frames(k);
+    for j=1:fr.count
+        row=row+1;
+        m(row,:)=[k,fr.frameId,fr.rangeBin(j),fr.dopplerBin(j), ...
+            fr.angleBin(j),fr.rangeMeters(j),fr.velocityMps(j),fr.angleDeg(j), ...
+            fr.mapX(j),fr.mapY(j),fr.markerArea(j)];
+    end
+end
+T=array2table(m,'VariableNames',varNames);
+end
