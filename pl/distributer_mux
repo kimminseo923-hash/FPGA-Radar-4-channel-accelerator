@@ -1,0 +1,83 @@
+`timescale 1ns / 1ps
+
+module distributer_mux
+(
+    input  wire        clk,
+    input  wire        rst_n,
+
+    // S-AXIS
+    input  wire [31:0] s_axis_tdata,
+    input  wire        s_axis_tvalid,
+    output wire        s_axis_tready,
+    input  wire        s_axis_tlast,
+
+    // M-AXIS 0
+    output wire [31:0] m_axis_0_tdata,
+    output wire        m_axis_0_tvalid,
+    input  wire        m_axis_0_tready,
+    output wire        m_axis_0_tlast,
+
+    // M-AXIS 1
+    output wire [31:0] m_axis_1_tdata,
+    output wire        m_axis_1_tvalid,
+    input  wire        m_axis_1_tready,
+    output wire        m_axis_1_tlast,
+
+    // M-AXIS 2
+    output wire [31:0] m_axis_2_tdata,
+    output wire        m_axis_2_tvalid,
+    input  wire        m_axis_2_tready,
+    output wire        m_axis_2_tlast,
+
+    // M-AXIS 3
+    output wire [31:0] m_axis_3_tdata,
+    output wire        m_axis_3_tvalid,
+    input  wire        m_axis_3_tready,
+    output wire        m_axis_3_tlast
+);
+
+    reg [1:0] port_sel;
+    reg [6:0] sample_cnt;
+
+    wire [3:0] ready_vec;
+    wire       transfer;
+
+    assign ready_vec = {m_axis_3_tready, m_axis_2_tready, m_axis_1_tready,m_axis_0_tready};
+
+    // No RAM/FIFO: backpressure of the selected output goes directly upstream.
+    assign s_axis_tready = rst_n && ready_vec[port_sel];
+    assign transfer = s_axis_tvalid && s_axis_tready;
+
+    // Route the current sample to exactly one output.
+    assign m_axis_0_tdata  = (port_sel == 2'd0) ? s_axis_tdata : 32'd0;
+    assign m_axis_1_tdata  = (port_sel == 2'd1) ? s_axis_tdata : 32'd0;
+    assign m_axis_2_tdata  = (port_sel == 2'd2) ? s_axis_tdata : 32'd0;
+    assign m_axis_3_tdata  = (port_sel == 2'd3) ? s_axis_tdata : 32'd0;
+
+    assign m_axis_0_tvalid = rst_n && s_axis_tvalid && (port_sel == 2'd0);
+    assign m_axis_1_tvalid = rst_n && s_axis_tvalid && (port_sel == 2'd1);
+    assign m_axis_2_tvalid = rst_n && s_axis_tvalid && (port_sel == 2'd2);
+    assign m_axis_3_tvalid = rst_n && s_axis_tvalid && (port_sel == 2'd3);
+
+    // Generate a TLAST on the 128th accepted sample of each output block.
+    // s_axis_tlast is kept for interface compatibility but is not forwarded.
+    assign m_axis_0_tlast  = m_axis_0_tvalid && (sample_cnt == 7'd127);
+    assign m_axis_1_tlast  = m_axis_1_tvalid && (sample_cnt == 7'd127);
+    assign m_axis_2_tlast  = m_axis_2_tvalid && (sample_cnt == 7'd127);
+    assign m_axis_3_tlast  = m_axis_3_tvalid && (sample_cnt == 7'd127);
+
+    always @(posedge clk) begin
+        if (!rst_n) begin
+            port_sel   <= 2'd0;
+            sample_cnt <= 7'd0;
+        end else if (transfer) begin
+            if (sample_cnt == 7'd127) begin
+                sample_cnt <= 7'd0;
+                port_sel   <= port_sel + 2'd1;
+            end else begin
+                sample_cnt <= sample_cnt + 7'd1;
+            end
+        end
+    end
+
+endmodule
