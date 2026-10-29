@@ -1,0 +1,401 @@
+`timescale 1ns / 1ps
+//////////////////////////////////////////////////////////////////////////////////
+// Company: 
+// Engineer: 
+// 
+// Create Date: 2026/09/24 22:23:00
+// Design Name: 
+// Module Name: transposition_ping_pong
+// Project Name: 
+// Target Devices: 
+// Tool Versions: 
+// Description: 
+// 
+// Dependencies: 
+// 
+// Revision:
+// Revision 0.01 - File Created
+// Additional Comments:
+// 
+//////////////////////////////////////////////////////////////////////////////////
+
+module transposition_ping_pong(
+    input  wire         clk,
+    input  wire         rst_n,
+
+    input  wire         s_axis_tvalid,
+    output wire         s_axis_tready,
+    input  wire [31:0]  s_axis_tdata,
+    input  wire         s_axis_tlast,
+
+    output reg  [31:0]  m_axis_tdata,
+    output reg          m_axis_tvalid,
+    input  wire         m_axis_tready,
+    output reg          m_axis_tlast
+);
+
+    // =========================================================
+    // Ping-Pong BRAM
+    //
+    // Buffer 0 : 0     ~ 32767
+    // Buffer 1 : 32768 ~ 65535
+    //
+    // 한 buffer:
+    //   128 x 256 x 32 bit
+    //
+    // 전체:
+    //   2 x 128 x 256 x 32 bit
+    // =========================================================
+    (* ram_style = "ultra" *) reg [31:0] buffer [0:65535];
+
+
+    // =========================================================
+    // Write side
+    //
+    // wt_count    = range sample : 0 ~ 127
+    // wt_line_cnt = chirp        : 0 ~ 255
+    //
+    // write address:
+    //
+    // [15]    = buffer select
+    // [14:8]  = range
+    // [7:0]   = chirp
+    //
+    // 따라서 read를 순차적으로 하면
+    //
+    // range0 : chirp0 ~ chirp255
+    // range1 : chirp0 ~ chirp255
+    // ...
+    //
+    // 로 transpose되어 나감.
+    // =========================================================
+    reg [6:0] wt_count;
+    reg [7:0] wt_line_cnt;
+    reg       wr_buf_sel;
+
+
+    // =========================================================
+    // Read side
+    // =========================================================
+    reg [14:0] rd_addr;
+    reg        rd_buf_sel;
+
+
+    // =========================================================
+    // Buffer state
+    //
+    // buf_full[0] = buffer0에 완전한 frame 존재
+    // buf_full[1] = buffer1에 완전한 frame 존재
+    // =========================================================
+    reg [1:0] buf_full;
+
+
+    // =========================================================
+    // Memory addresses
+    // =========================================================
+    wire [15:0] wr_addr;
+    wire [15:0] rd_mem_addr;
+
+    assign wr_addr = {wr_buf_sel, wt_count, wt_line_cnt};
+    assign rd_mem_addr = {rd_buf_sel, rd_addr};
+
+
+    // =========================================================
+    // AXI handshakes
+    // =========================================================
+    wire write_fire;
+    wire read_fire;
+
+    assign write_fire = s_axis_tvalid && s_axis_tready;
+    assign read_fire = m_axis_tvalid && m_axis_tready;
+
+
+    // =========================================================
+    // Write ready
+    //
+    // 현재 write buffer가 full이면
+    // 입력을 받으면 안 됨.
+    //
+    // 다른 buffer가 read 완료되면 full이 0이 되고
+    // 다시 ready가 올라감.
+    // =========================================================
+    assign s_axis_tready = rst_n && !buf_full[wr_buf_sel];
+
+
+    // =========================================================
+    // End of write frame
+    // =========================================================
+    wire frame_write_done;
+
+    assign frame_write_done = write_fire && (wt_count == 7'd127) && (wt_line_cnt == 8'd255);
+
+
+    // =========================================================
+    // Read pipeline
+    // =========================================================
+    reg output_frame_last;
+    wire frame_read_done;
+
+    assign frame_read_done = read_fire && output_frame_last;
+
+
+    /*
+     * 새 RAM word를 읽는 조건
+     *
+     * 1. 현재 read buffer가 full
+     *
+     * 2. output register가 비어 있거나
+     *
+     * 3. 현재 output이 handshake 되었고
+     *    현재 word가 frame 마지막이 아닐 때
+     */
+    wire ram_rd_en;
+
+    assign ram_rd_en = buf_full[rd_buf_sel] && (!m_axis_tvalid || (read_fire && !output_frame_last));
+
+
+    // =========================================================
+    // BRAM WRITE PORT
+    // =========================================================
+    always @(posedge clk) begin
+
+        if (write_fire) begin
+
+            buffer[wr_addr] <= s_axis_tdata;
+
+        end
+
+    end
+
+
+    // =========================================================
+    // BRAM READ PORT
+    // =========================================================
+    always @(posedge clk) begin
+
+        if (ram_rd_en) begin
+
+            m_axis_tdata <= buffer[rd_mem_addr];
+
+        end
+
+    end
+
+
+    // =========================================================
+    // WRITE COUNTERS
+    // =========================================================
+    always @(posedge clk) begin
+
+        if (!rst_n) begin
+
+            wt_count    <= 7'd0;
+            wt_line_cnt <= 8'd0;
+
+        end
+
+        else if (write_fire) begin
+
+            if (wt_count == 7'd127) begin
+
+                wt_count <= 7'd0;
+
+                if (wt_line_cnt == 8'd255) begin
+
+                    wt_line_cnt <= 8'd0;
+
+                end
+
+                else begin
+
+                    wt_line_cnt <= wt_line_cnt + 8'd1;
+
+                end
+
+            end
+
+            else begin
+
+                wt_count <= wt_count + 7'd1;
+
+            end
+
+        end
+
+    end
+
+
+    // =========================================================
+    // WRITE BUFFER SELECT
+    //
+    // 한 frame을 다 쓰면 반대 buffer로 이동.
+    //
+    // 반대 buffer가 아직 full이면
+    // s_axis_ready가 자동으로 0이 되어 기다림.
+    // =========================================================
+    always @(posedge clk) begin
+
+        if (!rst_n) begin
+
+            wr_buf_sel <= 1'b0;
+
+        end
+
+        else if (frame_write_done) begin
+
+            wr_buf_sel <= ~wr_buf_sel;
+
+        end
+
+    end
+
+
+    // =========================================================
+    // BUFFER FULL FLAGS
+    //
+    // write frame 완료:
+    //      해당 buffer full = 1
+    //
+    // read frame 완료:
+    //      해당 buffer full = 0
+    //
+    // 정상 동작에서는 동시에 같은 buffer를
+    // read/write 완료할 수 없음.
+    // =========================================================
+    always @(posedge clk) begin
+
+        if (!rst_n) begin
+
+            buf_full <= 2'b00;
+
+        end
+
+        else begin
+
+            if (frame_write_done) begin
+
+                buf_full[wr_buf_sel] <= 1'b1;
+
+            end
+
+
+            if (frame_read_done) begin
+
+                buf_full[rd_buf_sel] <= 1'b0;
+
+            end
+
+        end
+
+    end
+
+
+    // =========================================================
+    // READ BUFFER SELECT
+    //
+    // 한 frame을 다 읽으면 반대 buffer를 읽음.
+    //
+    // 반대 buffer가 아직 full이 아니라면
+    // ram_rd_en=0 상태로 기다림.
+    // =========================================================
+    always @(posedge clk) begin
+
+        if (!rst_n) begin
+
+            rd_buf_sel <= 1'b0;
+
+        end
+
+        else if (frame_read_done) begin
+
+            rd_buf_sel <= ~rd_buf_sel;
+
+        end
+
+    end
+
+
+    // =========================================================
+    // READ ADDRESS + AXIS OUTPUT
+    // =========================================================
+    always @(posedge clk) begin
+
+        if (!rst_n) begin
+
+            rd_addr <= 15'd0;
+
+            m_axis_tvalid <= 1'b0;
+            m_axis_tlast  <= 1'b0;
+
+            output_frame_last <= 1'b0;
+
+        end
+
+        else begin
+
+            /*
+             * 새로운 BRAM word load
+             */
+            if (ram_rd_en) begin
+
+                m_axis_tvalid <= 1'b1;
+
+
+                /*
+                 * Doppler 한 line =
+                 * 256 samples
+                 */
+                m_axis_tlast <= (rd_addr[7:0] == 8'd255);
+
+                /*
+                 * 전체 frame 마지막 word
+                 */
+                output_frame_last <= (rd_addr == 15'd32767);
+
+                /*
+                 * 다음 read address
+                 */
+                if (rd_addr == 15'd32767) begin
+
+                    rd_addr <= 15'd0;
+
+                end
+
+                else begin
+
+                    rd_addr <= rd_addr + 15'd1;
+
+                end
+
+            end
+
+
+            /*
+             * 마지막 output word가 실제로
+             * downstream에 전달된 경우
+             */
+            else if (frame_read_done) begin
+
+                rd_addr <= 15'd0;
+
+                m_axis_tvalid <= 1'b0;
+                m_axis_tlast  <= 1'b0;
+
+                output_frame_last <= 1'b0;
+
+            end
+
+        end
+
+    end
+
+
+    // =========================================================
+    // 현재 s_axis_last는 사용하지 않음.
+    //
+    // frame boundary는
+    // 128 samples x 256 chirps
+    // 내부 counter로 결정.
+    // =========================================================
+
+endmodule
