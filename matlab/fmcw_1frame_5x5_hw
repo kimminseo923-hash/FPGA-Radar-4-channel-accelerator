@@ -1,0 +1,122 @@
+function out = fmcw_1frame_5x5_hw(overrides)
+% ONE HW frame with 5x5 Gaussian-tapered RD target + independent Gaussian noise.
+% out=fmcw_1frame_5x5_hw();
+% out=fmcw_1frame_5x5_hw(struct('testNoiseSigma',2.56));
+% Offline: struct('processingMode','sw'). Plot displays ALL actual result points.
+% Default peak-bound amplitude=64, noise sigma=2.56, seed=42, spread sigma=1 bin.
+% Injected physical range=30..34, Doppler=62..66, angle=+4; raw range=27..31.
+% This test does not relax CFAR or the hardware exact 4-way intersection.
+if nargin<1, overrides=struct(); end
+assert(isstruct(overrides) && isscalar(overrides));
+amplitude=64;
+if isfield(overrides,'testAmplitude')
+    amplitude=overrides.testAmplitude;
+    overrides=rmfield(overrides,'testAmplitude');
+end
+noiseSigma=2.56; noiseSeed=42; spreadSigma=1;
+if isfield(overrides,'testNoiseSigma')
+    noiseSigma=overrides.testNoiseSigma;
+    overrides=rmfield(overrides,'testNoiseSigma');
+end
+if isfield(overrides,'testNoiseSeed')
+    noiseSeed=overrides.testNoiseSeed;
+    overrides=rmfield(overrides,'testNoiseSeed');
+end
+if isfield(overrides,'testSpreadSigma')
+    spreadSigma=overrides.testSpreadSigma;
+    overrides=rmfield(overrides,'testSpreadSigma');
+end
+assert(~isfield(overrides,'inputFile') && ~isfield(overrides,'backgroundFile'), ...
+    'This test creates its own ADC input and uses no background file.');
+base=struct('processingMode','hw','numFrames',1,'startFrame',1, ...
+    'rawChirps',256,'useBackground',false,'maxInflightFrames',1, ...
+    'interPacketPause',100e-6,'burstPackets',1,'verboseObjects',true, ...
+    'plotResults',true,'plotCumulative',false);
+names=fieldnames(overrides);
+for k=1:numel(names), base.(names{k})=overrides.(names{k}); end
+assert(base.numFrames==1 && base.startFrame==1 && base.rawChirps==256, ...
+    'This entry point always uses one complete 256-chirp frame.');
+assert(~base.useBackground,'Background subtraction is disabled for this test.');
+plot3d=base.plotResults;
+base.plotResults=false; % standalone bin-axis 3D plot below, not physical XY plot
+[adc,expected]=fmcw_make_patch(amplitude,noiseSigma,noiseSeed,spreadSigma);
+inputPath=[tempname '.bin'];
+removeInput=onCleanup(@() removeTemp(inputPath)); %#ok<NASGU>
+fmcw_write_dca_frame(inputPath,adc);
+base.inputFile=inputPath;
+fprintf('\nONE-FRAME 5x5 RD PATCH TEST\n');
+fprintf('Injected physical R=30..34, D=62..66; raw R=27..31; angle=4.\n');
+fprintf('25 injected tones, Gaussian amplitude taper sigma=%g bins. CFAR output count is NOT fixed at 25.\n',spreadSigma);
+fprintf('Noiseless time-domain peak bound=%d; Gaussian sigma(I/Q)=%g; seed=%u; input SNR=%.2f dB.\n', ...
+    amplitude,noiseSigma,noiseSeed,expected.nominalInputSnrDb);
+fprintf('512 datagrams, 524288 payload bytes; ADC clipped components=%d.\n',expected.adcClippedComponents);
+out=fmcw_4ch_hw_sw(base);
+out.patchTest.expected=expected;
+out.patchTest.axisConvention='X=raw range header; Y=signed Doppler bin; Z=signed Angle FFT bin';
+out.patchTest.actualXYZ=zeros(0,3);
+out.patchTest.pass=false;
+out.patchTest.resultSource=out.mode;
+for k=1:numel(out.rxFrames)
+    fr=out.rxFrames(k);
+    out.patchTest.actualXYZ=[out.patchTest.actualXYZ; ...
+        fr.rangeBin(:),fr.dopplerBin(:),fr.angleBin(:)]; %#ok<AGROW>
+end
+xyz=out.patchTest.actualXYZ;
+inPatch=ismember(xyz(:,1),expected.rangeHeaderBins) & ...
+    ismember(xyz(:,2),expected.dopplerBins);
+angleOk=(xyz(:,3)==expected.angleSigned);
+out.patchTest.inPatchMask=inPatch;
+out.patchTest.inPatchCount=nnz(inPatch);
+out.patchTest.outsidePatchCount=nnz(~inPatch);
+out.patchTest.matchedAngleCount=nnz(inPatch & angleOk);
+out.patchTest.centerDetected=any(all(xyz==[29 64 4],2));
+out.patchTest.targetDetected=out.complete && numel(out.rxFrames)==1 && any(inPatch & angleOk);
+% Pass is about the target neighborhood, NOT exactly 25 output detections.
+out.patchTest.pass=out.patchTest.targetDetected && all(inPatch & angleOk);
+fprintf('PATCH: received=%d, inside RD patch=%d, outside=%d, inside+angle4=%d, center=%d, pass=%d\n', ...
+    size(xyz,1),out.patchTest.inPatchCount,out.patchTest.outsidePatchCount, ...
+    out.patchTest.matchedAngleCount,out.patchTest.centerDetected,out.patchTest.pass);
+disp(xyz);
+if strcmp(out.mode,'hw') || strcmp(out.mode,'compare')
+    fprintf('Actually sent: %d frame(s), %d packets, %d bytes. No automatic retransmission.\n', ...
+        out.txFramesSent,out.txPacketsSent,out.txBytesSent);
+end
+fig=[];
+if plot3d && ~out.cfg.dryRun
+    fig=figure('Name','5x5 RD patch test: received XYZ bins','Color','w');
+    ax=axes('Parent',fig); hold(ax,'on'); grid(ax,'on'); box(ax,'on');
+    if ~isempty(xyz)
+        scatter3(ax,xyz(:,1),xyz(:,2),xyz(:,3),100,'b','filled');
+        for k=1:size(xyz,1)
+            text(ax,xyz(k,1),xyz(k,2),xyz(k,3), ...
+                sprintf('  (%d, %d, %d)',xyz(k,1),xyz(k,2),xyz(k,3)));
+        end
+    else
+        text(ax,64,0,0,'NO RECEIVED DETECTIONS','HorizontalAlignment','center');
+    end
+    % Expected coordinate is text only, never drawn as a fake received point.
+    xlabel(ax,'X: raw Range header bin (physical Range = mod(X+3,128))');
+    ylabel(ax,'Y: signed Doppler bin'); zlabel(ax,'Z: signed Angle FFT bin');
+    xlim(ax,[min([0;xyz(:,1)]) max([127;xyz(:,1)])]);
+    ylim(ax,[min([-128;xyz(:,2)]) max([127;xyz(:,2)])]);
+    zlim(ax,[min([-8;xyz(:,3)]) max([7;xyz(:,3)])]); view(ax,45,25);
+    title(ax,sprintf('%s | received %d point(s) | target raw R=27..31, D=62..66, A=4 | pass=%d', ...
+        upper(out.mode),size(xyz,1),out.patchTest.pass));
+end
+if out.cfg.saveFiles && ~isempty(out.outputDirectory)
+    savedInput=fullfile(out.outputDirectory,'patch_5x5_adc.bin');
+    [ok,msg]=copyfile(inputPath,savedInput); assert(ok,'%s',msg);
+    out.inputFile=savedInput; out.cfg.inputFile=savedInput;
+    out.patchTest.syntheticInputFile=savedInput;
+    T=array2table(xyz,'VariableNames',{'RangeHeader','DopplerSigned','AngleSigned'});
+    writetable(T,fullfile(out.outputDirectory,'patch_5x5_xyz.csv'));
+    if ~isempty(fig) && isgraphics(fig)
+        exportgraphics(fig,fullfile(out.outputDirectory,'patch_5x5_xyz.png'),'Resolution',150);
+    end
+    save(fullfile(out.outputDirectory,'fmcw_4ch_bin_xy_result.mat'),'out','-v7.3');
+end
+end
+
+function removeTemp(path)
+if isfile(path), delete(path); end
+end
