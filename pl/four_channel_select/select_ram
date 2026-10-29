@@ -1,0 +1,206 @@
+`timescale 1ns / 1ps
+
+// Compatible upstream for target_ram_revised.v.
+// 256x128 32-bit input pixels -> <=256 nonzero 64-bit sparse records.
+// A frame with no nonzero pixels emits ONE reserved empty-frame marker:
+// 64'h8000_0000_0000_0000 with TLAST=1.
+// Output preserves frame order and can stream one beat every clock.
+module select_ram (
+    input  wire        clk,
+    input  wire        rst_n,
+    
+    input  wire [31:0] s_axis_data,
+    input  wire        s_axis_valid,
+    output wire        s_axis_ready,
+    input  wire        s_axis_tlast,
+    
+    output wire [63:0] m_axis_tdata,
+    output reg         m_axis_tvalid,
+    input  wire        m_axis_tready,
+    output reg         m_axis_tlast,
+    
+    output reg         end_page
+);
+    localparam [8:0] MAX_SAVED_WORDS = 9'd256;
+    localparam [63:0] EMPTY_FRAME_MARKER = 64'h8000_0000_0000_0000;
+
+    (* ram_style = "block" *) reg [63:0] ram0 [0:255];
+    (* ram_style = "block" *) reg [63:0] ram1 [0:255];
+    
+    reg [63:0] ram0_read_data;
+    reg [63:0] ram1_read_data;
+
+    reg [7:0] sample_count;
+    reg [7:0] line_count;
+    reg       write_bank;
+    reg [8:0] saved_word_count;
+    reg       ram0_frame_ready;
+    reg       ram1_frame_ready;
+    reg [8:0] ram0_saved_count;
+    reg [8:0] ram1_saved_count;
+
+    reg       reading_active;
+    reg       read_bank;             // Expected read generation: 0,1,0,1,...
+    reg [8:0] read_total_words;
+    reg [8:0] next_read_index;
+    reg       output_empty_frame;
+
+    assign s_axis_ready = rst_n && (write_bank ? !ram1_frame_ready : !ram0_frame_ready);
+    
+    wire input_handshake = s_axis_valid && s_axis_ready; // 그냥 핸드쉐이크
+    
+    wire save_input_word = input_handshake && (s_axis_data != 32'd0) && (saved_word_count < MAX_SAVED_WORDS); // 핸드쉐이크도 하고 , 데이터도 0이 아니고 , 저장 공간도 있어야한다 
+    wire input_frame_complete = input_handshake && (sample_count == 8'd255) && (line_count == 8'd127); // 다 읽었다는 의미 (아마 s_last도 이거 1 되는 clk에 같이 in)
+    wire [8:0] completed_saved_count = saved_word_count + (save_input_word ? 9'd1 : 9'd0); // 이 경우는 + 1 아니면 안쓸거니 0
+    
+    wire [63:0] packed_input_word = {8'h00, line_count, sample_count, 8'h00, s_axis_data}; // 저장하는 데이터 구조 
+
+    wire output_handshake = m_axis_tvalid && m_axis_tready;
+    wire output_frame_complete = reading_active && output_handshake && m_axis_tlast; // 한번 켜지는 펄스 , 다 나갔다 
+
+    wire expected_read_frame_ready = read_bank ? ram1_frame_ready : ram0_frame_ready; // 하나라도 꽉 찼다면 ready
+    wire [8:0] expected_read_frame_count = read_bank ? ram1_saved_count : ram0_saved_count; // 지금 읽을애
+    wire opposite_read_frame_ready = read_bank ? ram0_frame_ready : ram1_frame_ready;
+    wire [8:0] opposite_read_frame_count = read_bank ? ram0_saved_count : ram1_saved_count; // 지금 읽는거 아닌애  
+
+    wire start_reading_frame = !reading_active && expected_read_frame_ready;
+    wire read_next_word = reading_active && output_handshake && !m_axis_tlast; // 나가곤 있는데 아직 더 나갈게 있다 
+    wire switch_read_bank = output_frame_complete && opposite_read_frame_ready;
+
+    wire ram0_read_enable = (start_reading_frame && !read_bank && expected_read_frame_count != 0) // 경우는 셋, 읽으라는 신호 + 0번 ram이라는 플레그 + 읽을 데이터가 있거나 
+                            || (read_next_word && !read_bank)                                     // 읽을 단어가 다음에도 있거나
+                            || (switch_read_bank && read_bank && opposite_read_frame_count != 0); // RAM1 출력 완료 후 RAM0으로 전환할 때, RAM0에 실제 저장된 데이터가 있으면 첫 번째 데이터 읽기
+                            
+    wire ram1_read_enable = (start_reading_frame && read_bank && expected_read_frame_count != 0) // 경우는 셋, 위와 동일
+                            || (read_next_word && read_bank) 
+                            || (switch_read_bank && !read_bank && opposite_read_frame_count != 0); 
+                            
+    wire [7:0] ram_read_address = (start_reading_frame || switch_read_bank) ? 8'd0 : next_read_index[7:0]; // 해당하면 0이라는 의미 , 최초 상황이거나 + 읽을 ram을 바꾸거나 , 이거 아니면 0이 아닌 값이 있음 
+
+    assign m_axis_tdata = output_empty_frame ? EMPTY_FRAME_MARKER : (read_bank ? ram1_read_data : ram0_read_data);
+
+    always @(posedge clk) begin // write_bank가 0 1 램중 어디 쓸지를 정하며 거기 쓰거나 읽는거에 해당하는 로직 , 저장과 출력은 독립적으로 동작한단걸 확인
+    
+        if (save_input_word && !write_bank)
+            ram0[saved_word_count[7:0]] <= packed_input_word;
+            
+        if (save_input_word && write_bank)
+            ram1[saved_word_count[7:0]] <= packed_input_word;
+            
+        if (ram0_read_enable)
+            ram0_read_data <= ram0[ram_read_address];
+            
+        if (ram1_read_enable)
+            ram1_read_data <= ram1[ram_read_address];
+            
+    end
+
+    always @(posedge clk) begin
+        if (!rst_n) begin
+            sample_count <= 8'd0;
+            line_count <= 8'd0;
+            write_bank <= 1'b0;
+            saved_word_count <= 9'd0;
+            ram0_frame_ready <= 1'b0;
+            ram1_frame_ready <= 1'b0;
+            ram0_saved_count <= 9'd0;
+            ram1_saved_count <= 9'd0;
+            reading_active <= 1'b0;
+            read_bank <= 1'b0;
+            read_total_words <= 9'd0;
+            next_read_index <= 9'd0;
+            output_empty_frame <= 1'b0;
+            m_axis_tvalid <= 1'b0;
+            m_axis_tlast <= 1'b0;
+            end_page <= 1'b0;
+        end 
+        else begin
+        
+            end_page <= 1'b0;
+
+            if (input_handshake) begin 
+            
+                if (input_frame_complete) begin // 한 장을 다 읽었다면 (맨 마지막 데이터에서 실행된다)
+                
+                    if (!write_bank) begin // 0 ram
+                        ram0_saved_count <= completed_saved_count; // 적은만큼 카운터 올리고
+                        ram0_frame_ready <= 1'b1; // EVEN when count=0 // 얘 됬다고 알려줌 
+                    end 
+                    else begin // 1 ram
+                        ram1_saved_count <= completed_saved_count;
+                        ram1_frame_ready <= 1'b1; // EVEN when count=0
+                    end
+                    
+                    write_bank <= ~write_bank; // 그리고 다시 다음 버퍼에 받을준비
+                    saved_word_count <= 9'd0;
+                    sample_count <= 8'd0;
+                    line_count <= 8'd0;
+                    end_page <= 1'b1; // 1clk동안 나가는 펄스인데 아마 디버깅용인듯? 왜 있는지는 모름 
+                    
+                end 
+                else begin // 핸드쉐이크가 진행되면 cnt는 올라간다. 다만 진짜 저장된 데이터는 save_input_word다 
+                
+                    if (save_input_word)
+                        saved_word_count <= saved_word_count + 9'd1;
+                        
+                    if (sample_count == 8'd255) begin
+                        sample_count <= 8'd0;
+                        line_count <= line_count + 8'd1;
+                    end 
+                    else begin
+                        sample_count <= sample_count + 8'd1;
+                    end
+                    
+                end
+            end
+
+            if (!reading_active) begin // 아직 안 읽었다
+            
+                if (start_reading_frame) begin // 읽기 시작 
+                
+                    reading_active <= 1'b1;
+                    read_total_words <= expected_read_frame_count;
+                    next_read_index <= 9'd1;
+                    output_empty_frame <= (expected_read_frame_count == 9'd0); // 비었으면 읽을거 x 
+                    m_axis_tvalid <= 1'b1;
+                    m_axis_tlast <= (expected_read_frame_count <= 9'd1); // 비었으면 이게 끝
+                    
+                end
+            end 
+            else if (output_handshake) begin // 읽는중 
+            
+                if (m_axis_tlast) begin
+                
+                    if (!read_bank)
+                        ram0_frame_ready <= 1'b0;
+                    else
+                        ram1_frame_ready <= 1'b0;
+                        
+                    read_bank <= ~read_bank;
+                    
+                    if (switch_read_bank) begin
+                        // Prefetched opposite-bank RAM[0] on this same edge.
+                        read_total_words <= opposite_read_frame_count;
+                        next_read_index <= 9'd1;
+                        output_empty_frame <= (opposite_read_frame_count == 9'd0);
+                        m_axis_tvalid <= 1'b1;
+                        m_axis_tlast <= (opposite_read_frame_count <= 9'd1);
+                    end 
+                    else begin
+                        reading_active <= 1'b0; // 다음에 읽어야할게 비었다면 이게 꺼지고 다음 완료에서 1로 올라가길 기다린다
+                        output_empty_frame <= 1'b0;
+                        m_axis_tvalid <= 1'b0;
+                        m_axis_tlast <= 1'b0;
+                    end
+                    
+                end 
+                else begin
+                
+                    next_read_index <= next_read_index + 9'd1;
+                    m_axis_tlast <= (next_read_index == read_total_words - 9'd1); //0을 다른 reg값으로 대체했으니 한칸 빼기
+                    
+                end
+            end
+        end
+    end
+endmodule
