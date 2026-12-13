@@ -1,6 +1,6 @@
-ㅇ# 4-Channel FMCW Radar Accelerator on ZCU104
+# 4-Channel FMCW Radar Accelerator on ZCU104
 
-A four-channel FPGA accelerator for FMCW radar processing. The ZCU104 runs parallel range–Doppler FFTs and CA-CFAR detection, then forwards selected detections to the Arm processor for angle estimation.
+A four-channel FPGA accelerator for FMCW radar processing. The ZCU104 runs parallel range–Doppler FFTs and CA-CFAR detection, then stores selected detections in memory. CPU 1 estimates angles from these detections and sends the results to CPU 0 for transmission to the PC.
 
 ZCU104에서 **4채널 레이더 한 프레임을 DMA 전송 포함 1.7 ms**에 처리했습니다. 네 채널의 검출 좌표를 입력 단계에서 비교하도록 RTL을 변경해 **Target RAM 블록의 BRAM 사용량을 21개에서 13개로** 줄였습니다.
 
@@ -21,10 +21,9 @@ ZCU104에서 **4채널 레이더 한 프레임을 DMA 전송 포함 1.7 ms**에 
 
 ```mermaid
 flowchart TD
-    PC["PC · MATLAB 데이터 재생"] -->|UDP| ETH["CPU 0 · Ethernet 송수신"]
-    ETH --> MEM["DDR4 · 프레임 버퍼"]
-    MEM --> DMA["CPU 1 · AXI DMA 제어"]
-    subgraph PL["FPGA · 100 MHz"]
+    PC["PC · MATLAB 데이터 재생"] -->|UDP| RX["CPU 0 · 수신"]
+    RX --> DMA["AXI DMA"]
+    subgraph PL["PL · 100 MHz"]
         MUX["채널 분배 MUX"] --> R["128-point Range FFT × 4"]
         R --> T["전치 버퍼"]
         T --> D["256-point Doppler FFT × 4"]
@@ -32,9 +31,11 @@ flowchart TD
         C --> S["Target RAM · 채널별 검출 좌표 비교 및 선택"]
     end
     DMA --> MUX
-    S -->|AXI DMA| ANG["CPU 1 · Angle FFT"]
-    ANG --> ETH
-    ETH -->|UDP| VIEW["PC · 결과 시각화"]
+    S -->|추출 결과| MEM["DDR4 메모리"]
+    MEM --> CPU1["CPU 1"]
+    CPU1 --> ANG["Angle FFT 처리"]
+    ANG --> TX["CPU 0 · 송신"]
+    TX -->|UDP| VIEW["PC · 결과 시각화"]
 ```
 
 ## 설계에서 해결한 문제
@@ -54,11 +55,13 @@ flowchart TD
 
 ### FFT 대기 시간과 데이터 유실 분석
 
-Vivado ILA로 FFT IP 앞뒤의 대기 구간과 데이터 유실 지점을 확인했습니다. FFT 처리와 버퍼 접근이 겹치도록 파이프라인을 구성하고, 후단이 일시 정지할 때 데이터가 유실되지 않도록 Doppler FFT IP를 Non-Realtime 모드로 설정했습니다.
+Vivado ILA로 FFT IP 앞뒤의 대기 구간과 데이터 유실 지점을 확인했습니다. FFT 처리와 버퍼 접근이 겹치도록 파이프라닝 모드로 구성하고, 후단이 일시 정지할 때 데이터가 유실되지 않도록 Doppler FFT IP를 Non-Realtime 모드로 설정했습니다.
 
 ### 듀얼 코어에서 인터럽트 분리
 
-CPU 0은 lwIP 기반 Ethernet 통신을, CPU 1은 DMA 제어와 각도 연산을 담당합니다. Ethernet 수신 중 시스템이 멈추는 현상을 GIC 레지스터에서 추적해 인터럽트 ID별로 처리 함수를 분리했습니다.
+CPU 0은 PC에서 받은 데이터를 AXI DMA를 통해 PL로 전달합니다. CPU 1은 메모리에 저장된 검출 결과를 읽고 Angle FFT를 수행합니다. CPU 0은 CPU 1에서 받은 결과를 UDP로 PC에 전송합니다.
+
+Ethernet 수신 중 시스템이 멈추는 현상을 GIC 레지스터에서 추적해 인터럽트 ID별로 처리 함수를 분리했습니다.
 
 ## 소스 코드
 
@@ -68,7 +71,7 @@ CPU 0은 lwIP 기반 Ethernet 통신을, CPU 1은 DMA 제어와 각도 연산을
 | [ps/](./ps/) | C 기반 듀얼 코어 제어, Ethernet 통신, DMA, 각도 연산 |
 | [matlab/](./matlab/) | 데이터 파싱, UDP 통신, 결과 시각화 |
 
-주요 설계 범위는 FPGA 데이터 경로와 제어 RTL, 검출 좌표 선택 로직, 듀얼 코어 연동입니다. FFT와 DMA에는 Vivado IP를 사용했습니다. MATLAB 코드는 기존 IWR1843BOOST 파싱 코드를 바탕으로 AI의 도움을 받아 작성했습니다.
+주요 설계 범위는 FPGA 데이터 경로와 제어 RTL, 검출 좌표 선택 로직, 듀얼 코어 연동입니다. FFT와 DMA에는 Vivado IP를 사용했습니다. MATLAB 코드는 기존 프로젝트1의 IWR1843BOOST 파싱 코드를 바탕으로 AI의 도움을 받아 작성했습니다.
 
 <details>
 <summary>Vivado 및 Vitis 설정 메모</summary>
@@ -81,7 +84,6 @@ CPU 0은 lwIP 기반 Ethernet 통신을, CPU 1은 DMA 제어와 각도 연산을
 | 128 | `0x2AAB` |
 | 256 | `0x00AAAB` |
 
-- DMA 양방향 버스트 길이 설정값은 256입니다.
 - 두 코어의 ELF가 동일한 메모리 영역에 배치되지 않도록 각 링커 스크립트에서 주소 범위를 확인합니다.
 
 </details>
