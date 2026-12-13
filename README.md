@@ -17,6 +17,11 @@ ZCU104에서 **4채널 레이더 한 프레임을 DMA 전송 포함 1.7 ms**에 
 
 기능 검증에는 MATLAB에서 생성한 모의 신호를 사용했습니다. 입력에 지정한 거리·속도·각도와 처리 결과를 비교했고, 별도로 저장 데이터를 재생하여 프레임 유실 여부를 확인했습니다.
 
+## CFAR CA , Target Ram 내부 아키텍쳐
+<img width="1480" height="514" alt="ca-cfar-architecture" src="https://github.com/user-attachments/assets/8e5f63f3-4125-4753-94d8-9f47e65eb09d" />
+<img width="1597" height="637" alt="target-ram-architecture" src="https://github.com/user-attachments/assets/081844a5-39b5-463e-9050-a32b2513996c" />
+
+
 ## 데이터 흐름
 
 ```mermaid
