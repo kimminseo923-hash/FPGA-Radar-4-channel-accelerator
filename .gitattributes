@@ -1,0 +1,2 @@
+pl/** linguist-language=Verilog
+pl/**/*.md linguist-language=Markdown
